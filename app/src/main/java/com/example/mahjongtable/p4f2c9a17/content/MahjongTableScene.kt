@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
@@ -61,6 +62,9 @@ import kotlin.math.sin
 import kotlin.math.hypot
 
 private const val TAG = "MahjongScene"
+
+/** 分帧构建的总阶段数（见 `MahjongSceneState.buildStage`）。 */
+private const val BUILD_STAGES = 7
 
 // ---- 阶段动画参数（全部由 sync tick 推进，绝不让对局驱动 delay 等动画）----
 /** 换三张飞牌总时长（毫秒）。 */
@@ -174,17 +178,27 @@ fun MahjongTableScene(
             AttachmentPanel("dockPanel") { DockPanelContent() }
         },
         initial = { content, attachment ->
+            // 只做阶段1：资源 + 层级 + **转牌** + 面板锚点（这一帧内转牌就能出现）
             scene.build(content, game, context)
-            // 建完场景（锚点已就绪）再把面板挂上去
+            // 锚点在阶段1 已就位，因此面板可以立刻挂上
             scene.attachPanels(attachment.entity("infoPanel"), attachment.entity("dockPanel"))
-            // 通知外层：场景已就绪，加载指示可以撤掉了
-            onBuilt()
         },
         update = { content, _ ->
             scene.fitIfNeeded(content)
             Unit // update 的返回类型是 Unit?，测量结果只写日志
         },
     )
+
+    // 分帧增量构建：每让出一帧就补一批，把"一次建完 ~280 个实体导致主线程冻结 1~2 秒"
+    // 拆成"第 1 帧出转牌 → 之后牌桌、四家牌墙逐步长出来"。
+    // 用 withFrameNanos 而不是固定 delay：严格按帧推进，渲染出当前已建部分再继续。
+    LaunchedEffect(scene) {
+        while (!scene.isBuildComplete) {
+            withFrameNanos { }
+            scene.advanceBuildStage()
+        }
+        onBuilt()
+    }
 
     // 牌墙倾角：未准备时平行桌沿（0°），准备后与桌沿成 20° 夹角
     LaunchedEffect(ready) {
@@ -456,6 +470,18 @@ private class MahjongSceneState {
     private var swapSelected: Set<Int> = emptySet()
     /** 是否已点「准备」。**未准备前不发牌** —— 四家手牌一律不渲染。 */
     private var isReady: Boolean = false
+    /**
+     * 分帧构建进度：0=未开始；1=资源+层级+转牌+面板锚点；2=牌桌；
+     * 3..6=四家座位（含牌墙）；7=完成。
+     *
+     * `build()` 只做阶段1（这一帧内让转牌出现），其余由 `advanceBuildStage()`
+     * 每帧推进一批 —— 否则 ~280 个实体一次性创建会把主线程冻住 1~2 秒。
+     */
+    private var buildStage = 0
+    /** 场景是否已全部建完；未建完不测边界（否则会按半成品算出错误的 fit 缩放）。 */
+    val isBuildComplete: Boolean get() = buildStage >= BUILD_STAGES
+    /** 应用 Context：音效改为懒加载，不占首帧。 */
+    private var appContext: Context? = null
 
     // ---- 阶段动画状态（全部由 sync tick 推进，不阻塞对局驱动）----
 
@@ -546,9 +572,9 @@ private class MahjongSceneState {
         if (root != null) return // 幂等：重组或重复调用不重复建场景
         lastGame = game
         assets = context.assets
+        appContext = context
 
-        // 音效：运行时合成 WAV 并从 file:// 加载（项目无随包音频素材）
-        sounds = runCatching { Sounds(context) }.getOrNull()
+        // 音效改**懒加载**：合成 WAV 是纯 IO，放在首帧会拖慢转牌出现（见 playSound）
         // 1. 资源：网格与材质先持久化，供所有实体共享
         tableMesh = MeshResource.createBox(
             Vector3(Layout.TABLE, Layout.TABLE_THICK, Layout.TABLE),
@@ -626,63 +652,8 @@ private class MahjongSceneState {
         content.addEntity(owner)
         owner.addChild(sceneRoot)
 
-        // 3. 牌桌：木框、毛毡、金属包边与桌脚共享少量网格和材质
-        buildTable(sceneRoot)
-
-        // 4. 三个动态区域的 root：位置=座位偏移、偏航=座位朝向，子实体只用局部坐标
-        for (seat in 0 until 4) {
-            val yaw = Layout.seatYaw(seat)
-            val wallBase = Layout.seatAxis(seat, Layout.WALL_OFFSET)
-            val handBase = Layout.seatAxis(seat, Layout.HAND_OFFSET)
-            val riverBase = Layout.seatAxis(seat, Layout.RIVER_OFFSET)
-            val meldBase = Layout.seatAxis(seat, Layout.MELD_OFFSET)
-
-            val wallRoot = Entity().also { it.setName("wallRoot$seat") }
-                .place(wallBase.x, 0f, wallBase.z, yaw)
-            val handRoot = Entity().also { it.setName("handRoot$seat") }
-                .place(handBase.x, 0f, handBase.z, yaw)
-            val riverRoot = Entity().also { it.setName("riverRoot$seat") }
-                .place(riverBase.x, 0f, riverBase.z, yaw)
-            val meldRoot = Entity().also { it.setName("meldRoot$seat") }
-                .place(meldBase.x, 0f, meldBase.z, yaw)
-
-            sceneRoot.addChild(wallRoot)
-            sceneRoot.addChild(handRoot)
-            sceneRoot.addChild(riverRoot)
-            sceneRoot.addChild(meldRoot)
-            wallRoots[seat] = wallRoot
-            handRoots[seat] = handRoot
-            riverRoots[seat] = riverRoot
-            meldRoots[seat] = meldRoot
-
-            // 牌墙实体一次性建好，之后只切可见性（避免每步重建）
-            // 上下两层叠放；每家张数不同（28/28/26/26），摞数与居中按这家自己算，
-            // 全为偶数 → 每摞正好上下两张，不会出现"孤零零一张下层牌"
-            val seatCount = Layout.WALL_ENTITIES_BY_SEAT[seat]
-            val seatStacks = seatCount / 2
-            for (i in 0 until seatCount) {
-                val stack = i / 2
-                val layer = i % 2
-                val x = (stack - (seatStacks - 1) / 2f) * Layout.STEP
-                val y = Layout.flatTileY + layer * Layout.TILE_D
-                val entity = ModelEntity(flatTileMesh, handBodyMaterial)
-                    .place(x, y, 0f)
-                    .also { it.setName("wall$seat-$i") }
-                // 牌墙的牌是扣着的，朝上那一面就是牌背，贴牌背素材
-                entity.addChild(
-                    ModelEntity(facePlateMesh, backMaterial)
-                        .place(0f, Layout.TILE_D / 2f + 0.0005f, 0f, pitchDeg = -90f)
-                        .also { it.setName("wallBack$seat-$i") }
-                )
-                wallRoot.addChild(entity)
-                wallTileEntities[seat][i] = entity
-            }
-        }
-
-        // 5. 骰子容器：桌面中心的空位（四家牌河还没铺到这里）
-        diceRoot = Entity().also { it.setName("diceRoot") }.place(0f, 0f, 0f)
-        sceneRoot.addChild(diceRoot!!)
-        // 加载/待机指示：发财牌漂在桌面正中央（未准备时可见，点准备后隐藏）
+        // 加载/待机指示：发财牌漂在桌面正中央（未准备时可见，点准备后隐藏）。
+        // **必须在阶段1 就建出来** —— 用户"点进牌局瞬间要看到的"就是它
         buildLoadSpinner(sceneRoot)
 
         // 5.5 HUD 挂载面板的锚点（信息面板在牌桌上方悬浮、dock 面板在玩家侧桌沿）
@@ -695,10 +666,98 @@ private class MahjongSceneState {
         sceneRoot.addChild(infoAnchor!!)
         sceneRoot.addChild(dockAnchor!!)
 
-        // 6. 手牌 / 牌河完全由对局状态驱动
-        sync(game)
+        // 阶段1 到此完成：转牌与面板锚点已就位，其余交给 advanceBuildStage() 逐帧补齐
+        buildStage = 1
+    }
 
-        // 7. 场景已挂载；实际缩放放到 fitIfNeeded() 里按实测边界做
+    /**
+     * **分帧推进场景构建** —— 由 composable 里的 `LaunchedEffect` 每让出一帧调一次。
+     *
+     * 目的：`build()` 原本在主线程一次跑完（~280 个实体 + 资源 ≈ 1~2 秒），
+     * 期间**什么都渲染不出来**（SDK 限制：`SpatialView.initial`/`update` 都在主线程，
+     * 文档 `spatial-sdk_performance-&-debugging_troubleshoot-common-bottlenecks-and-issues.md`
+     * 明确要求"避免在 initial/update 里做长时间阻塞"）。拆开后：
+     * 第 1 帧出转牌 → 之后每帧补一批，牌桌与牌墙**逐步长出来**。
+     *
+     * 线程约束（文档结论）：**实体/组件操作必须在主线程**，只有"加载"类 IO 可以放
+     * `Dispatchers.IO`（`spatial-sdk_resource-management_model.md`：模型加载后
+     * "all entity/component-related operations must be performed on the main thread"）。
+     * 因此这里**不切线程**，只做分帧。
+     */
+    fun advanceBuildStage() {
+        if (buildStage <= 0 || buildStage >= BUILD_STAGES) return
+        val game = lastGame ?: return
+        val sceneRoot = fittedRoot ?: return
+        when (buildStage) {
+            1 -> stageTable(sceneRoot)
+            // 阶段 3..6 = 四家座位（每帧一家，牌墙逐步出现）
+            in 2..5 -> buildSeat(buildStage - 2, sceneRoot)
+            6 -> {
+                // 手牌 / 牌河完全由对局状态驱动；放最后一帧，避免半成品被 sync 读到
+                sync(game)
+                buildStage = BUILD_STAGES
+            }
+        }
+    }
+
+    /** 阶段2：静态牌桌（木框/毛毡/包边/桌脚）+ 骰子容器。 */
+    private fun stageTable(sceneRoot: Entity) {
+        buildTable(sceneRoot)
+        // 骰子容器：桌面中心的空位（四家牌河还没铺到这里）
+        diceRoot = Entity().also { it.setName("diceRoot") }.place(0f, 0f, 0f)
+        sceneRoot.addChild(diceRoot!!)
+        buildStage = 2
+    }
+
+    /** 阶段3~6：一家座位的 root（牌墙/手牌/牌河/副露）+ 该家牌墙实体，一家一帧。 */
+    private fun buildSeat(seat: Int, sceneRoot: Entity) {
+        val yaw = Layout.seatYaw(seat)
+        val wallBase = Layout.seatAxis(seat, Layout.WALL_OFFSET)
+        val handBase = Layout.seatAxis(seat, Layout.HAND_OFFSET)
+        val riverBase = Layout.seatAxis(seat, Layout.RIVER_OFFSET)
+        val meldBase = Layout.seatAxis(seat, Layout.MELD_OFFSET)
+
+        val wallRoot = Entity().also { it.setName("wallRoot$seat") }
+            .place(wallBase.x, 0f, wallBase.z, yaw)
+        val handRoot = Entity().also { it.setName("handRoot$seat") }
+            .place(handBase.x, 0f, handBase.z, yaw)
+        val riverRoot = Entity().also { it.setName("riverRoot$seat") }
+            .place(riverBase.x, 0f, riverBase.z, yaw)
+        val meldRoot = Entity().also { it.setName("meldRoot$seat") }
+            .place(meldBase.x, 0f, meldBase.z, yaw)
+
+        sceneRoot.addChild(wallRoot)
+        sceneRoot.addChild(handRoot)
+        sceneRoot.addChild(riverRoot)
+        sceneRoot.addChild(meldRoot)
+        wallRoots[seat] = wallRoot
+        handRoots[seat] = handRoot
+        riverRoots[seat] = riverRoot
+        meldRoots[seat] = meldRoot
+
+        // 牌墙实体一次性建好，之后只切可见性（避免每步重建）
+        // 上下两层叠放；每家张数不同（28/28/26/26），摞数与居中按这家自己算，
+        // 全为偶数 → 每摞正好上下两张，不会出现"孤零零一张下层牌"
+        val seatCount = Layout.WALL_ENTITIES_BY_SEAT[seat]
+        val seatStacks = seatCount / 2
+        for (i in 0 until seatCount) {
+            val stack = i / 2
+            val layer = i % 2
+            val x = (stack - (seatStacks - 1) / 2f) * Layout.STEP
+            val y = Layout.flatTileY + layer * Layout.TILE_D
+            val entity = ModelEntity(flatTileMesh, handBodyMaterial)
+                .place(x, y, 0f)
+                .also { it.setName("wall$seat-$i") }
+            // 牌墙的牌是扣着的，朝上那一面就是牌背，贴牌背素材
+            entity.addChild(
+                ModelEntity(facePlateMesh, backMaterial)
+                    .place(0f, Layout.TILE_D / 2f + 0.0005f, 0f, pitchDeg = -90f)
+                    .also { it.setName("wallBack$seat-$i") }
+            )
+            wallRoot.addChild(entity)
+            wallTileEntities[seat][i] = entity
+        }
+        buildStage = 3 + seat
     }
 
     /** 静态牌桌：毛毡嵌入木框，包边贴在木框顶面，桌脚与桌沿底面接触。 */
@@ -757,7 +816,8 @@ private class MahjongSceneState {
      */
     fun fitIfNeeded(content: SpatialViewContent): String {
         val target = fittedRoot ?: return "no-fitted-root"
-        if (!resourcesCreated) return "no-resources"
+        // 分帧构建未完成时**不能测边界**：半成品的包围盒算出来的 fit 缩放是错的
+        if (!isBuildComplete) return "building"
 
         val topLeftBack = content.convertPosition(
             Vector3.ZERO,
@@ -1583,6 +1643,9 @@ private class MahjongSceneState {
      * 播放音效。失败静默忽略 —— 音效缺失绝不能影响牌局。
      */
     private fun playSound(kind: SoundKind) {
+        val ctx = appContext ?: return
+        // 懒加载：合成 WAV（写文件 + 解码）是纯 IO，放在首帧会拖慢转牌出现
+        if (sounds == null) sounds = runCatching { Sounds(ctx) }.getOrNull()
         val res = sounds?.resource(kind) ?: return
         val target = fittedRoot ?: return
         runCatching { target.playAudio(res) }
@@ -1763,6 +1826,8 @@ private class MahjongSceneState {
         // build() 可能中途失败，只在确实创建过资源后才释放
         if (!resourcesCreated) return
         resourcesCreated = false
+        // 分帧构建被中途销毁：进度归零，避免下次 build() 被 advanceBuildStage 直接跳过
+        buildStage = 0
         listOf(
             tableMesh, edgeMesh, trimXMesh, trimZMesh, legMesh, footMesh,
             flatTileMesh, standTileMesh, facePlateMesh, diceMesh, dicePipMesh,
