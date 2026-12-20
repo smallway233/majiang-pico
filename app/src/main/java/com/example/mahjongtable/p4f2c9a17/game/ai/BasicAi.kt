@@ -4,6 +4,7 @@ import com.example.mahjongtable.p4f2c9a17.game.engine.Claim
 import com.example.mahjongtable.p4f2c9a17.game.engine.MahjongGame
 import com.example.mahjongtable.p4f2c9a17.game.engine.Meld
 import com.example.mahjongtable.p4f2c9a17.game.engine.effectiveTiles
+import com.example.mahjongtable.p4f2c9a17.game.model.Suit
 import com.example.mahjongtable.p4f2c9a17.game.model.Tile
 import com.example.mahjongtable.p4f2c9a17.game.rules.HandRules
 import kotlin.math.abs
@@ -11,9 +12,9 @@ import kotlin.math.abs
 /**
  * 保守型 AI：够用来跑通单机对局与自动化测试，不追求牌力。
  *
- * 策略：
- * - 出牌：打「最没用」的那张（孤张字牌 > 幺九孤张 > 中张孤张；对子/刻子价值高）
- * - 鸣牌：只在**鸣完能听牌**时才碰/吃/杠，否则过；胡牌必胡
+ * 血战到底策略：
+ * - 出牌：**先把定缺的花色打干净**（缺门不清不能碰/杠/胡），再按「最没用」的那张打
+ * - 鸣牌：只在**鸣完仍听牌**（且缺门已清）时才碰/杠，否则过；胡牌必胡
  */
 object BasicAi {
 
@@ -22,11 +23,23 @@ object BasicAi {
      *
      * @param hand 当前手牌
      * @param melds 已有的副露（只影响展示，不参与打牌评估）
+     * @param voidSuit 该玩家定的缺门；给定时优先把缺门花色打干净
      */
-    fun chooseDiscard(hand: List<Tile>, melds: List<Meld> = emptyList()): Tile {
+    fun chooseDiscard(hand: List<Tile>, melds: List<Meld> = emptyList(), voidSuit: Suit? = null): Tile {
         require(hand.isNotEmpty()) { "手牌为空" }
         val counts = HandRules.toCounts(hand)
-        // 手里只剩一张且已听牌时，随便打（调用方应先尝试胡牌）
+
+        // 定缺优先：缺门的牌无论长什么样都要先处理掉
+        if (voidSuit != null) {
+            val voidTiles = hand.filter { it.suit == voidSuit }
+            if (voidTiles.isNotEmpty()) {
+                return voidTiles
+                    .distinctBy { it.index }
+                    .minWithOrNull(compareBy({ usefulness(counts, it.index) }, { -it.index }))
+                    ?: voidTiles.first()
+            }
+        }
+
         return hand
             .distinctBy { it.index }
             .minWithOrNull(compareBy({ usefulness(counts, it.index) }, { -it.index }))
@@ -59,7 +72,7 @@ object BasicAi {
             }
             val canTenpaiAfter = candidates.any { after ->
                 after.size + effectiveMelds.size == HandRules.WINNING_SIZE - 1 &&
-                    HandRules.isTenpai(effectiveMelds + after)
+                    HandRules.isTenpai(effectiveMelds + after, game.voidSuitOf(player))
             }
             if (canTenpaiAfter) return claim
         }

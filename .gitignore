@@ -40,3 +40,28 @@ google-services.json
 
 # 临时文件：debug 构建的 INTERNET 权限（仅供 Scene Inspector 调试），不进提交
 app/src/debug/AndroidManifest.xml
+
+# >>> pico-cli managed: do not edit >>>
+/.dsh/skills/pico-spatial-app-designer/
+/.dsh/skills/porting-android-app/
+/.dsh/skills/scene-inspector/
+/.dsh/skills/spatial-accessibility/
+/.dsh/skills/spatial-app-dev-workflow/
+/.dsh/skills/spatial-app-onboarding/
+/.dsh/skills/spatial-app-performance-analysis/
+/.dsh/skills/spatial-app-performance-workflow/
+/.dsh/skills/spatial-bundle-scene-reader/
+/.dsh/skills/spatial-design-to-app/
+/.dsh/skills/spatial-editor/
+/.dsh/skills/spatial-quality-review/
+/.dsh/skills/spatial-sdk-guideline/
+/.dsh/skills/spatial-sdk-scene-builder/
+/.dsh/skills/spatial-sdk-update/
+/.dsh/skills/spatialml-debugging/
+/.dsh/skills/spatialml/
+/.dsh/skills/threejs-to-spatial/
+/PICO-SPATIAL-AGENTIC-TOOLS.AGENTS.md
+/.pico-env.json
+/.pico/
+/.pico-setup-resources.*.tmp/
+# <<< pico-cli managed <<<

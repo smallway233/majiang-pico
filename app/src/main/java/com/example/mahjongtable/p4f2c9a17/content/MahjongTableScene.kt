@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import com.example.mahjongtable.p4f2c9a17.game.ai.BasicAi
 import com.example.mahjongtable.p4f2c9a17.game.engine.MahjongGame
+import com.example.mahjongtable.p4f2c9a17.game.engine.Meld
 import com.example.mahjongtable.p4f2c9a17.game.engine.Phase
 import com.example.mahjongtable.p4f2c9a17.game.model.Suit
 import com.example.mahjongtable.p4f2c9a17.game.model.Tile
@@ -28,6 +29,7 @@ import com.pico.spatial.core.ecs.animation.AnimationBindTarget
 import com.pico.spatial.core.ecs.animation.EaseType
 import com.pico.spatial.core.ecs.animation.TweenAnimation
 import com.pico.spatial.core.container.SpatialViewContent
+import com.pico.spatial.core.ecs.AttachmentPanelComponent
 import com.pico.spatial.core.ecs.CollisionComponent
 import com.pico.spatial.core.ecs.Entity
 import com.pico.spatial.core.ecs.InteractableComponent
@@ -60,6 +62,23 @@ import kotlin.math.hypot
 
 private const val TAG = "MahjongScene"
 
+// ---- 阶段动画参数（全部由 sync tick 推进，绝不让对局驱动 delay 等动画）----
+/** 换三张飞牌总时长（毫秒）。 */
+private const val SWAP_FLY_MS = 620L
+/** 杠牌弹起高度（米）与下落时长。 */
+private const val JUMP_LIFT = 0.05f
+private const val JUMP_MS = 360L
+/** 定缺标记停留时长与缩小消失时长。 */
+private const val VOID_MARKER_MS = 1400L
+private const val VOID_MARKER_FADE_MS = 320L
+/** 发牌：每张牌间隔（毫秒）。与 setup 分支 120ms 的 tick 配合 → 14 张约 0.84s（1s 内）。 */
+private const val DEAL_TILE_MS = 55f
+/** 发牌：四家之间的错开，让发牌有先后感。 */
+private const val DEAL_SEAT_STAGGER_MS = 36L
+
+/** HUD 面板刷新节流：等待分支每 120ms 走一次，全量重建 content 太频繁。 */
+private const val PANEL_REFRESH_MS = 300L
+
 /** 每步（摸/打/鸣）之间的间隔，便于肉眼观察牌局推进。 */
 private const val STEP_MS = 500L
 
@@ -77,9 +96,15 @@ fun MahjongTableScene(
     ready: Boolean,
     onStateChanged: () -> Unit = {},
     onRoundOver: () -> Unit = {},
+    /** 换三张阶段已选中要换出的手牌；选中的牌在 3D 里抬高并做边缘高亮。 */
+    swapSelected: List<Tile> = emptyList(),
+    /** 场景构建完成 —— 用于让进游戏时的加载指示在 `build()` 跑完后消失。 */
+    onBuilt: () -> Unit = {},
 ) {
     val scene = remember { MahjongSceneState() }
     val context = LocalContext.current
+    // 换三张选中变化 → 强制重建 0 号手牌（选中牌抬高 + 边缘高亮）
+    LaunchedEffect(swapSelected) { scene.setSwapSelection(swapSelected) }
     // @Composable 属性只能在组合上下文里读，必须在 pointerInput 之外取好再捕获
     val converter = LocalPhysicalLengthConverter.current
     val density = LocalDensity.current
@@ -140,7 +165,19 @@ fun MahjongTableScene(
                     }
                 }
             },
-        initial = { content, _ -> scene.build(content, game, context) },
+        // 两个 HUD 面板（SpatialView 的 attachments 参数，Method 2）：
+        // 面板是**世界空间里的小区域**、不带碰撞体，所以既合并回单窗口、又不截断手牌射线
+        attachments = {
+            AttachmentPanel("infoPanel") { InfoPanelContent() }
+            AttachmentPanel("dockPanel") { DockPanelContent() }
+        },
+        initial = { content, attachment ->
+            scene.build(content, game, context)
+            // 建完场景（锚点已就绪）再把面板挂上去
+            scene.attachPanels(attachment.entity("infoPanel"), attachment.entity("dockPanel"))
+            // 通知外层：场景已就绪，加载指示可以撤掉了
+            onBuilt()
+        },
         update = { content, _ ->
             scene.fitIfNeeded(content)
             Unit // update 的返回类型是 Unit?，测量结果只写日志
@@ -150,6 +187,8 @@ fun MahjongTableScene(
     // 牌墙倾角：未准备时平行桌沿（0°），准备后与桌沿成 20° 夹角
     LaunchedEffect(ready) {
         scene.animateWallTilt(if (ready) Layout.WALL_TILT_READY else 0f)
+        // 未准备前不发牌（四家手牌不渲染），准备后才把已发的牌显示出来
+        scene.setReady(ready)
     }
 
     // 对局驱动：准备后先掷骰子定庄，再轮到玩家时等待输入，否则由 AI 摸打；每步后把状态同步到 3D 场景
@@ -167,8 +206,19 @@ fun MahjongTableScene(
                     lastBeatMs = nowMs
                     Log.i(TAG, "driver alive: phase=${game.phase} cur=${game.current} wall=${game.wall.size}")
                 }
+                // 开局门禁：换三张 / 定缺没走完时不能摸打 —— 引擎此时 draw/discard 会直接拒绝，
+                // 继续 stepGame 只会空转；改成交给 UI（HUD 的换三张/定缺按钮）推进
+                if (!game.isSetupComplete) {
+                    scene.sync(game)
+                    scene.refreshPanels()
+                    delay(120)
+                    waitTicks++
+                    if (waitTicks % 10 == 0) onStateChanged()
+                    continue
+                }
                 if (scene.isWaitingForPlayer(game)) {
                     scene.sync(game)
+                    scene.refreshPanels()
                     delay(120)
                     // 等待期间也节流通知（约每 1.2s 一次），避免状态文案停留在旧值
                     waitTicks++
@@ -177,12 +227,14 @@ fun MahjongTableScene(
                     waitTicks = 0
                     scene.stepGame(game)
                     scene.sync(game)
+                    scene.refreshPanels()
                     delay(STEP_MS)
                     // 只在状态真正推进后通知 HUD 重组；等待期间不通知，避免每 120ms 空转
                     onStateChanged()
                 }
             }
             scene.sync(game) // 终局状态（胡牌/流局）
+            scene.refreshPanels()
             scene.onRoundFinished(game)
             onStateChanged()
             Log.i(TAG, "round over: winner=${game.winner} draw=${game.isDrawGame}")
@@ -247,10 +299,33 @@ private object Layout {
     const val DRAWN_GAP = 0.5f * TILE_W - (STEP - TILE_W)
 
     /**
-     * 每家牌墙 21 张 = 84 张，正好等于发完牌后 `MahjongGame.wall` 的剩余量，
-     * 所以"牌墙随摸牌变短"可以一一对应地隐藏实体。
+     * 血战到底（108 张）：开局发走 53 张（庄 14 + 闲 13×3）后牌墙剩 **55 张**。
+     *
+     * 把这 55 张按 [WALL_SIZE] 切成四段，**从 `openingSeat` 起分给各家** ——
+     * 开牌就是从开门那家的墙开始取，所以第 0 段归开门家。
+     *
+     * 注意：引擎 `deal()` 会先把较小骰点对应的墩挪到牌墙末尾再发牌，
+     * 因此"牌墙的第几张"只对**剩余的 55 张**有意义；牌是扣着的，物理上是哪张无所谓。
      */
-    const val WALL_COUNT = 21
+    const val WALL_TOTAL = 55
+
+    /** 四段长度（14+14+14+13 = 55），下标 k 对应 `order[k] = (openingSeat + k) % 4`。 */
+    val WALL_SIZE = intArrayOf(14, 14, 14, 13)
+
+    /** 各段在剩余牌墙中的起点下标。 */
+    val WALL_PREFIX = intArrayOf(0, 14, 28, 42)
+
+    /**
+     * 每家**未准备时**的牌墙实体数（张）：**28 / 28 / 26 / 26 = 108 张**。
+     *
+     * 必须**全是偶数** —— 27 张是奇数，两层叠放必然多出一张孤零零的下层牌
+     * （"单独的一个麻将在下方"）。按约定把多出来的两张匀给另外两家，
+     * 凑成 28/28/26/26，这样**每摞都正好上下两张**。
+     */
+    val WALL_ENTITIES_BY_SEAT = intArrayOf(28, 28, 26, 26)
+
+    /** 实体数组长度取各家中最大值；只有 26 张的那家最后两个槽位为 null（`?: continue` 跳过）。 */
+    const val WALL_ENTITIES = 28
 
     const val HAND_COUNT = 13        // 每家手牌的张数
     const val RIVER_COLS = 6         // 牌河每行张数
@@ -359,6 +434,45 @@ private class MahjongSceneState {
     /** 牌背贴图与材质：所有牌型共用一张圣诞卡素材（见 assets/tile_back.png）。 */
     private lateinit var backTexture: TextureResource
     private lateinit var backMaterial: UnlitMaterial
+    /** 换三张选中态：牌体四条竖边的细杆网格 + 亮色材质（凸出棱线约 1mm）。 */
+    private lateinit var highlightEdgeMesh: MeshResource
+    private lateinit var highlightMaterial: UnlitMaterial
+    /** 0 号手牌里已选中要换出的牌型索引；选中的牌抬高 1/3 牌高并做边缘高亮。 */
+    private var swapSelected: Set<Int> = emptySet()
+    /** 是否已点「准备」。**未准备前不发牌** —— 四家手牌一律不渲染。 */
+    private var isReady: Boolean = false
+
+    // ---- 阶段动画状态（全部由 sync tick 推进，不阻塞对局驱动）----
+
+    /** 换三张飞牌：四家交出的牌从自家手牌区飞向接收方。 */
+    private var swapFly: SwapFlyState? = null
+    /** 杠牌"弹起后落回"的下落动画。 */
+    private val dropJumps = mutableListOf<DropJump>()
+    /** 定缺标记（浮出 → 缩小消失）。 */
+    private val voidMarkers = mutableListOf<VoidMarker>()
+    /** 发牌动画起点；`Long.MIN_VALUE` = 当前不在发牌。 */
+    private var dealStartMs = Long.MIN_VALUE
+    /** 上一帧的换三张/定缺状态，用于检测"刚发生"。 */
+    private var swapWasCommitted = false
+    private var voidWasChosen = false
+    /** 上一帧的抢杠挂起状态（进入/解除各打一条日志，便于定位复现）。 */
+    private var robWasPending = false
+
+    private class SwapFlyState(
+        val startMs: Long,
+        val entities: List<Entity>,
+        val from: List<Vector3>,
+        val to: List<Vector3>,
+    )
+
+    /** [base] 是牌的落点（含 x/z），动画只改 y：先抬到 base.y + [lift] 再落回。 */
+    private class DropJump(val entity: Entity, val startMs: Long, val base: Vector3, val lift: Float)
+
+    private class VoidMarker(val entity: Entity, val startMs: Long, var fading: Boolean = false, var destroyAtMs: Long = 0L)
+    /** 最近一次同步的对局；供 `setReady()` 在没有 game 参数时也能重摆牌墙。 */
+    private var lastGame: MahjongGame? = null
+    /** 牌墙布局指纹（状态 + 开门家）。相同则跳过重摆，避免每 tick 白算 108 次 setPosition。 */
+    private var lastWallLayoutKey: String? = null
 
     /** 手牌牌面：按牌型索引（0..33）各一套材质，材质内嵌该牌型的贴图。 */
     private val faceMaterials = mutableMapOf<Int, UnlitMaterial>()
@@ -373,10 +487,21 @@ private class MahjongSceneState {
     private val handRoots = arrayOfNulls<Entity>(4)
     private val riverRoots = arrayOfNulls<Entity>(4)
     private val meldRoots = arrayOfNulls<Entity>(4)
-    private val wallTileEntities = Array(4) { arrayOfNulls<Entity>(Layout.WALL_COUNT) }
+    private val wallTileEntities = Array(4) { arrayOfNulls<Entity>(Layout.WALL_ENTITIES) }
 
     /** 骰子容器（桌面中心，开局掷出的两枚骰子留在里面）。 */
     private var diceRoot: Entity? = null
+
+    // ---- HUD 挂载面板（单窗口方案，取代原来的第二个浮窗）----
+    /** 信息面板锚点：悬浮在牌桌上方、朝向玩家（数据看这里）。 */
+    private var infoAnchor: Entity? = null
+    /** dock 面板锚点：贴在玩家一侧桌沿（操作按钮看这里）。 */
+    private var dockAnchor: Entity? = null
+    /** 由 `SpatialView(attachments = ...)` 创建的两个面板实体。 */
+    private var infoPanelEntity: Entity? = null
+    private var dockPanelEntity: Entity? = null
+    /** 面板刷新节流（ms）：等待分支每 120ms 走一次，全量重建太频繁。 */
+    private var lastPanelRefreshMs = 0L
 
     /** 牌墙当前倾角（度）：0 = 平行桌沿，未准备态；30 = 准备态。 */
     private var wallTiltDeg = 0f
@@ -401,6 +526,7 @@ private class MahjongSceneState {
     /** 一次性构建整个场景。 */
     fun build(content: SpatialViewContent, game: MahjongGame, context: Context) {
         if (root != null) return // 幂等：重组或重复调用不重复建场景
+        lastGame = game
         assets = context.assets
 
         // 音效：运行时合成 WAV 并从 file:// 加载（项目无随包音频素材）
@@ -461,6 +587,14 @@ private class MahjongSceneState {
         brassMaterial = UnlitMaterial.create().apply { setBaseColor(Color4(0.62f, 0.43f, 0.16f, 1f)) }.persisted()
         handBodyMaterial = UnlitMaterial.create().apply { setBaseColor(Color4(0.93f, 0.91f, 0.83f, 1f)) }.persisted()
         backMaterial = UnlitMaterial.create().apply { setBaseColorTexture(backTexture) }.persisted()
+
+        // 换三张选中态的边缘高亮：细杆贴着牌体四条竖边，材质用亮黄（无光照，不受打光影响）
+        highlightEdgeMesh = MeshResource.createBox(
+            Vector3(0.0022f, Layout.TILE_H, 0.0022f),
+        ).persisted()
+        highlightMaterial = UnlitMaterial.create()
+            .apply { setBaseColor(Color4(1f, 0.86f, 0.15f, 1f)) }
+            .persisted()
         diceBodyMaterial = UnlitMaterial.create().apply { setBaseColor(Color4(0.97f, 0.96f, 0.93f, 1f)) }.persisted()
         resourcesCreated = true
 
@@ -504,10 +638,17 @@ private class MahjongSceneState {
             meldRoots[seat] = meldRoot
 
             // 牌墙实体一次性建好，之后只切可见性（避免每步重建）
-            for (i in 0 until Layout.WALL_COUNT) {
-                val x = (i - (Layout.WALL_COUNT - 1) / 2f) * Layout.STEP
+            // 上下两层叠放；每家张数不同（28/28/26/26），摞数与居中按这家自己算，
+            // 全为偶数 → 每摞正好上下两张，不会出现"孤零零一张下层牌"
+            val seatCount = Layout.WALL_ENTITIES_BY_SEAT[seat]
+            val seatStacks = seatCount / 2
+            for (i in 0 until seatCount) {
+                val stack = i / 2
+                val layer = i % 2
+                val x = (stack - (seatStacks - 1) / 2f) * Layout.STEP
+                val y = Layout.flatTileY + layer * Layout.TILE_D
                 val entity = ModelEntity(flatTileMesh, handBodyMaterial)
-                    .place(x, Layout.flatTileY, 0f)
+                    .place(x, y, 0f)
                     .also { it.setName("wall$seat-$i") }
                 // 牌墙的牌是扣着的，朝上那一面就是牌背，贴牌背素材
                 entity.addChild(
@@ -523,6 +664,16 @@ private class MahjongSceneState {
         // 5. 骰子容器：桌面中心的空位（四家牌河还没铺到这里）
         diceRoot = Entity().also { it.setName("diceRoot") }.place(0f, 0f, 0f)
         sceneRoot.addChild(diceRoot!!)
+
+        // 5.5 HUD 挂载面板的锚点（信息面板在牌桌上方悬浮、dock 面板在玩家侧桌沿）
+        //    注意：面板是世界空间里的**小区域**、不带碰撞体，因此不会截断空间射线 ——
+        //    这正是"单窗口 + 挂载面板"能取代"HUD 独立浮窗"的原因。
+        infoAnchor = Entity().also { it.setName("infoPanelAnchor") }
+            .place(0f, Layout.tableTopY + 0.15f, -0.06f, yawDeg = 0f, pitchDeg = -15f)
+        dockAnchor = Entity().also { it.setName("dockPanelAnchor") }
+            .place(0f, Layout.tableTopY - 0.02f, 0.385f, yawDeg = 0f, pitchDeg = -12f)
+        sceneRoot.addChild(infoAnchor!!)
+        sceneRoot.addChild(dockAnchor!!)
 
         // 6. 手牌 / 牌河完全由对局状态驱动
         sync(game)
@@ -733,7 +884,12 @@ private class MahjongSceneState {
 
             Phase.DISCARD -> {
                 if (game.selfDrawWin()) return true
-                val tile = BasicAi.chooseDiscard(game.handOf(game.current), game.melds[game.current])
+                // 血战：AI 也必须优先打缺门（缺门没清不能碰杠胡）
+                val tile = BasicAi.chooseDiscard(
+                    game.handOf(game.current),
+                    game.melds[game.current],
+                    game.voidSuitOf(game.current),
+                )
                 val ok = game.discard(tile)
                 if (ok) playSound(SoundKind.DISCARD)
                 ok
@@ -818,6 +974,14 @@ private class MahjongSceneState {
      * @return 是否成功出牌（非自己的回合、或点到别人的牌时返回 false）
      */
     fun onPlayerTileTapped(game: MahjongGame, entity: Entity): Boolean {
+        // ---- 换三张阶段：点手牌 = 勾选 / 取消勾选要换出的牌 ----
+        if (!game.isSetupComplete && !game.isSwapCommitted) {
+            val picked = playerTileFor(entity, game) ?: return false
+            val ok = TableState.toggleSwap(picked)
+            Log.i(TAG, "swap pick ${picked.displayName} ok=$ok picked=${TableState.swapPick.size}")
+            return ok
+        }
+
         if (game.phase != Phase.DISCARD || game.current != 0) {
             Log.i(TAG, "tap ignored: not player's turn (phase=${game.phase} cur=${game.current})")
             return false
@@ -859,34 +1023,303 @@ private class MahjongSceneState {
      */
     fun sync(game: MahjongGame) {
         if (!resourcesCreated) return
+        lastGame = game
         syncWall(game)
         for (seat in 0 until 4) {
             syncHand(seat, game)
             syncRiver(seat, game)
             syncMelds(seat, game)
         }
+        // 状态/开门家变了就重摆牌墙（有指纹去重，正常每 tick 只做一次字符串比较）
+        layoutWallSeats(game)
+        // 推进换三张飞牌 / 杠牌下落 / 定缺标记等阶段动画（帧驱动，不阻塞对局）
+        advanceAnimations(game)
     }
 
+    /**
+     * 牌墙可见性：**两态**。
+     *
+     * - **未准备** → 整副 **108 张全显示**（每家 27 个实体、两层 14 摞），看起来就是"还没发牌"
+     * - **准备后** → 只显示剩余的 **55 张**（血战开局已发走 53 张）
+     *
+     * 准备后的判定（这段刚修过"摸牌牌堆不减"的 bug，**别改判定方式**）：
+     * - 第 k 段归 `order[k] = (openingSeat + k) % 4`（开牌从开门家的墙开始取）
+     * - 剩余是一段连续区间 `[head, 55 - tail)`：`removed = 55 - wall.size`、
+     *   `tail = kongEvents.size`（杠后从尾部倒摸）、`head = removed - tail`（普通从头部正摸）
+     * - 段内第 i 张的全局号是 `lo + i`，**逐张判它是否落在区间内** —— 不能用
+     *   "最后一张序号+1"当数量（那样段头被取走后仍全显示，摸牌牌堆不减）
+     * - 再叠一层段长上限 `i < size`：准备后 14..26 号实体恒隐藏
+     *
+     * 可见性要同时切子实体"牌背片"的 `ModelComponent.isVisible`，否则贴图会留在原地。
+     */
     private fun syncWall(game: MahjongGame) {
+        // 未准备 = 整副 108 张全显示
+        if (!isReady) {
+            for (seat in 0 until 4) {
+                val row = wallTileEntities[seat] ?: continue
+                for (entity in row) {
+                    if (entity != null) setWallEntityVisible(entity, visible = true)
+                }
+            }
+            return
+        }
+
         val total = game.wall.size
-        val perSide = total / 4
-        val extra = total % 4
-        for (seat in 0 until 4) {
-            val visible = perSide + if (seat < extra) 1 else 0
-            for (i in 0 until Layout.WALL_COUNT) {
-                val entity = wallTileEntities[seat][i] ?: continue
-                val model = entity.components[ModelComponent::class.java] ?: continue
-                val shouldShow = i < visible
-                if (model.isVisible != shouldShow) model.isVisible = shouldShow
+        val removed = Layout.WALL_TOTAL - total
+        if (removed < 0) return // 尚未按血战牌墙初始化（理论不会发生）
+
+        // 尾部取走的张数：每杠一次补一张；墙已空时补不出，所以封顶在 removed 内
+        val tail = game.kongEvents.size.coerceIn(0, removed)
+        val head = removed - tail
+
+        // 第 k 段归 order[k]，order 从开门家起（开牌就从开门家的墙开始取）
+        val order = (0 until 4).map { (game.openingSeat + it) % 4 }
+        for (k in order.indices) {
+            val seat = order[k]
+            val lo = Layout.WALL_PREFIX[k]
+            val size = Layout.WALL_SIZE[k]
+            val row = wallTileEntities[seat] ?: continue
+            for (i in row.indices) {
+                val entity = row[i] ?: continue
+                val global = lo + i
+                // ① 段长上限：准备后只用前 size 个实体 ② 落在剩余区间内才显示
+                val shouldShow = i < size && global >= head && global < Layout.WALL_TOTAL - tail
+                setWallEntityVisible(entity, visible = shouldShow)
             }
         }
     }
 
+    /** 切换一张牌墙实体（及其"牌背片"子实体）的可见性。 */
+    private fun setWallEntityVisible(entity: Entity, visible: Boolean) {
+        val model = entity.components[ModelComponent::class.java] ?: return
+        if (model.isVisible != visible) model.isVisible = visible
+        // 子实体"牌背片"有自己独立的 ModelComponent，**不会**跟着父级隐藏，
+        // 不同步切换就会出现"牌墙摸走了，那张贴图还留在原地"
+        entity.getChildren().forEach { child ->
+            val childModel = child.components[ModelComponent::class.java] ?: return@forEach
+            if (childModel.isVisible != visible) childModel.isVisible = visible
+        }
+    }
+
+    // ---------------------------------------------------------------- 阶段动画
+
+    /**
+     * 推进所有阶段动画。每 tick 由 [sync] 调一次 —— **帧驱动，绝不让对局驱动 `delay` 等动画**。
+     */
+    private fun advanceAnimations(game: MahjongGame) {
+        val now = SystemClock.elapsedRealtime()
+
+        // 换三张刚交收 → 四家交出的牌飞向接收方
+        if (game.isSwapCommitted != swapWasCommitted) {
+            if (game.isSwapCommitted) startSwapFly(game, now)
+            swapWasCommitted = game.isSwapCommitted
+        }
+        // 定缺刚完成 → 各家手牌区浮出"缺X"标记
+        if (game.isVoidChosen != voidWasChosen) {
+            if (game.isVoidChosen) spawnVoidMarkers(game, now)
+            voidWasChosen = game.isVoidChosen
+        }
+        // 发牌动画结束 → 之后手牌直接全显
+        if (dealStartMs != Long.MIN_VALUE && now - dealStartMs > 4000L) dealStartMs = Long.MIN_VALUE
+
+        // 抢杠挂起：进入/解除各打一条，logcat 里 grep `robKong` 即可复现定位
+        if (game.isRobKongPending != robWasPending) {
+            robWasPending = game.isRobKongPending
+            Log.i(TAG, "robKong pending=${game.isRobKongPending} winners=${game.winners} kongs=${game.kongEvents.size}")
+        }
+
+        // ① 换三张飞牌
+        swapFly?.let { fly ->
+            val t = (now - fly.startMs).toFloat() / SWAP_FLY_MS
+            if (t >= 1f) {
+                fly.entities.forEach { it.destroy(recursively = true) }
+                swapFly = null
+            } else {
+                val k = t * t * (3f - 2f * t) // smoothstep：起步与收尾都缓
+                for (i in fly.entities.indices) {
+                    val a = fly.from[i]
+                    val b = fly.to[i]
+                    fly.entities[i].components[TransformComponent::class.java]?.setPosition(
+                        Vector3(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.z + (b.z - a.z) * k),
+                    )
+                }
+            }
+        }
+
+        // ② 杠牌"弹起 → 落回"
+        val jumpIt = dropJumps.iterator()
+        while (jumpIt.hasNext()) {
+            val j = jumpIt.next()
+            val tr = j.entity.components[TransformComponent::class.java]
+            val t = (now - j.startMs).toFloat() / JUMP_MS
+            if (t >= 1f) {
+                tr?.setPosition(j.base)
+                jumpIt.remove()
+            } else {
+                tr?.setPosition(Vector3(j.base.x, j.base.y + j.lift * (1f - t), j.base.z))
+            }
+        }
+
+        // ③ 定缺标记：停留 → 缩小消失 → 销毁（不留下常驻实体）
+        val markerIt = voidMarkers.iterator()
+        while (markerIt.hasNext()) {
+            val m = markerIt.next()
+            val elapsed = now - m.startMs
+            if (elapsed >= VOID_MARKER_MS && !m.fading) {
+                m.fading = true
+                m.destroyAtMs = now + VOID_MARKER_FADE_MS
+                playScaleOut(m.entity, VOID_MARKER_FADE_MS / 1000f)
+            }
+            if (m.fading && now >= m.destroyAtMs) {
+                m.entity.destroy(recursively = true)
+                markerIt.remove()
+            }
+        }
+    }
+
+    /** 换三张：四家交出的牌从各自手牌区飞向接收方（世界空间，挂在 `fittedRoot` 下）。 */
+    private fun startSwapFly(game: MahjongGame, now: Long) {
+        val parent = fittedRoot ?: return
+        val entities = mutableListOf<Entity>()
+        val from = mutableListOf<Vector3>()
+        val to = mutableListOf<Vector3>()
+        for (seat in 0 until 4) {
+            val outgoing = game.swapSelectionOf(seat)
+            if (outgoing.isEmpty()) continue
+            val handPos = handRoots[seat]?.components?.get(TransformComponent::class.java)?.position ?: continue
+            val targetPos = handRoots[game.swapTargetOf(seat)]
+                ?.components?.get(TransformComponent::class.java)?.position ?: continue
+            for ((i, tile) in outgoing.withIndex()) {
+                val offset = (i - (outgoing.size - 1) / 2f) * Layout.STEP
+                val start = Vector3(handPos.x + offset, Layout.standTileY, handPos.z)
+                val end = Vector3(targetPos.x + offset, Layout.standTileY, targetPos.z)
+                val body = ModelEntity(standTileMesh, handBodyMaterial).also {
+                    it.setName("swapFly$seat-$i:${tile.displayName}")
+                    parent.addChild(it)
+                }
+                faceMaterialFor(tile)?.let { material ->
+                    body.addChild(
+                        ModelEntity(facePlateMesh, material)
+                            .place(0f, 0f, Layout.PLATE_Z)
+                            .also { it.setName("swapFlyFace$seat-$i") },
+                    )
+                }
+                body.components[TransformComponent::class.java]?.setPosition(start)
+                playPopIn(body)
+                entities += body
+                from += start
+                to += end
+            }
+        }
+        if (entities.isEmpty()) return
+        swapFly = SwapFlyState(now, entities, from, to)
+    }
+
+    /** 定缺：在各家手牌区上方浮出"缺X"标记（世界空间，朝向玩家；停留后缩小消失）。 */
+    private fun spawnVoidMarkers(game: MahjongGame, now: Long) {
+        val parent = fittedRoot ?: return
+        for (seat in 0 until 4) {
+            val suit = game.voidSuitOf(seat) ?: continue
+            val material = voidMarkerMaterialFor(suit) ?: continue
+            val mesh = voidMarkerMesh ?: continue
+            val handPos = handRoots[seat]?.components?.get(TransformComponent::class.java)?.position ?: continue
+            val marker = ModelEntity(mesh, material).also {
+                it.setName("void$seat:${suit.name}")
+                parent.addChild(it)
+            }
+            marker.components[TransformComponent::class.java]?.setPosition(
+                Vector3(handPos.x, Layout.standTileY + 0.075f, handPos.z),
+            )
+            playPopIn(marker)
+            voidMarkers += VoidMarker(marker, now)
+        }
+    }
+
+    /** 缩小到 0（"淡出"的近似）：走 SDK 自带动画，不阻塞 tick。 */
+    private fun playScaleOut(target: Entity, durationSec: Float) {
+        runCatching {
+            target.playAnimation(
+                AnimationResource.generateWithTweenAnimation(
+                    TweenAnimation.createTweenAnimation(
+                        bindTarget = AnimationBindTarget.bindScale(),
+                        from = Vector3(1f, 1f, 1f),
+                        to = Vector3(0.01f, 0.01f, 0.01f),
+                        duration = durationSec,
+                        easeType = EaseType.EASE_IN,
+                    )
+                )
+            )
+        }
+    }
+
+    /** 定缺标记：每种花色一份材质，四个座位共用；网格只建一次。 */
+    private var voidMarkerMesh: MeshResource? = null
+    private val voidMarkerMaterials = mutableMapOf<Suit, UnlitMaterial>()
+
+    private fun voidMarkerMaterialFor(suit: Suit): UnlitMaterial? {
+        voidMarkerMaterials[suit]?.let { return it }
+        if (voidMarkerMesh == null) {
+            voidMarkerMesh = MeshResource.createPlane(0.052f, 0.024f).persisted()
+        }
+        val texture = TextureResource(voidMarkerBitmap(suit)).persisted()
+        faceTextures += texture // 复用"待释放贴图"清单，destroy 时统一 close
+        val material = UnlitMaterial.create().apply { setBaseColorTexture(texture) }.persisted()
+        voidMarkerMaterials[suit] = material
+        return material
+    }
+
+    /**
+     * "缺X"标记贴图：Canvas 现画（与牌面素材同一套路）。
+     * 位图不参与 Compose 主题，故这里用固定色而非 `PicoTheme`。
+     */
+    private fun voidMarkerBitmap(suit: Suit): Bitmap {
+        val w = 208
+        val h = 96
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(android.graphics.Color.rgb(28, 30, 36))
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        paint.color = android.graphics.Color.rgb(238, 238, 238)
+        paint.textSize = 54f
+        canvas.drawText("缺", w * 0.31f, h * 0.72f, paint)
+        paint.color = when (suit) {
+            Suit.WAN -> android.graphics.Color.rgb(235, 96, 96)
+            Suit.TONG -> android.graphics.Color.rgb(121, 168, 245)
+            Suit.TIAO -> android.graphics.Color.rgb(128, 203, 132)
+            Suit.HONOR -> android.graphics.Color.rgb(220, 220, 220)
+        }
+        paint.textSize = 60f
+        val label = when (suit) {
+            Suit.WAN -> "万"
+            Suit.TONG -> "筒"
+            Suit.TIAO -> "条"
+            Suit.HONOR -> "字"
+        }
+        canvas.drawText(label, w * 0.71f, h * 0.74f, paint)
+        return bitmap
+    }
+
     private fun syncHand(seat: Int, game: MahjongGame) {
         val root = handRoots[seat] ?: return
+        if (!isReady) {
+            // 未准备 = 不发牌：清空这家手牌并记住"已清"，避免每次 sync 都反复销毁重建
+            if (handSignature[seat]?.isNotEmpty() != false) {
+                root.destroyChildren()
+                handSignature[seat] = emptyList()
+                if (seat == 0) tileByEntity.clear()
+            }
+            return
+        }
         val hand = game.handOf(seat)
         val signature = hand.map { it.index }
-        if (signature == handSignature[seat]) return
+        if (signature == handSignature[seat]) {
+            // 手牌没变也要刷新发牌进度：逐张出现靠"可见数量"推进，而不是重建
+            applyDealVisibility(seat, root, hand.size)
+            return
+        }
         handSignature[seat] = signature
         root.destroyChildren()
         if (seat == 0) tileByEntity.clear() // 玩家手牌实体已销毁，反查表必须同步失效
@@ -896,6 +1329,39 @@ private class MahjongSceneState {
         for (i in hand.indices) {
             val x = handTileX(i, hand.size, drawnAtEnd)
             root.addChild(makeHandTile(seat, i, hand[i], x))
+        }
+        applyDealVisibility(seat, root, hand.size)
+    }
+
+    /**
+     * 发牌逐张出现：把这家手牌的**可见数量**按时间推进（不重建实体，只切可见性）。
+     *
+     * - 不在发牌窗口内（`dealStartMs == MIN_VALUE`）→ 全显
+     * - 发牌窗口内：`elapsed = now - dealStartMs - 座位错开`，每 [DEAL_TILE_MS] 暴露一张
+     *   → 14 张约 0.84s（1s 内），四家有 [DEAL_SEAT_STAGGER_MS] 的先后错开
+     * - 新露出的牌补一个 [playPopIn]；隐藏与露出都要同步子实体（牌面片/牌背片/亮杆），
+     *   否则贴图会留在原地（本项目已踩过）
+     */
+    private fun applyDealVisibility(seat: Int, root: Entity, count: Int) {
+        val now = SystemClock.elapsedRealtime()
+        val visible = if (dealStartMs == Long.MIN_VALUE) {
+            count
+        } else {
+            val elapsed = now - dealStartMs - seat * DEAL_SEAT_STAGGER_MS
+            if (elapsed <= 0f) 0 else ((elapsed / DEAL_TILE_MS).toInt() + 1).coerceIn(0, count)
+        }
+        val children = root.getChildren()
+        for (i in children.indices) {
+            val body = children[i] ?: continue
+            val model = body.components[ModelComponent::class.java] ?: continue
+            val show = i < visible
+            if (model.isVisible == show) continue
+            model.isVisible = show
+            if (show) playPopIn(body) // 到点才出现的牌弹一下
+            body.getChildren().forEach { child ->
+                val cm = child.components[ModelComponent::class.java] ?: return@forEach
+                if (cm.isVisible != show) cm.isVisible = show
+            }
         }
     }
 
@@ -928,8 +1394,11 @@ private class MahjongSceneState {
 
     /** 手牌：立起，正面挂牌面片（牌体素色，花色只在正面）。 */
     private fun makeHandTile(seat: Int, index: Int, tile: Tile, x: Float): Entity {
+        // 换三张选中：整张牌抬高 1/3 牌高，并给四条竖边加亮杆（"边缘高亮"）
+        val selected = seat == 0 && tile.index in swapSelected
+        val y = Layout.standTileY + if (selected) Layout.TILE_H / 3f else 0f
         val body = ModelEntity(standTileMesh, handBodyMaterial)
-            .place(x, Layout.standTileY, 0f)
+            .place(x, y, 0f)
             .also { it.setName("hand$seat-$index:${tile.displayName}") }
         val face = faceMaterialFor(tile)?.let { material ->
             ModelEntity(facePlateMesh, material)
@@ -943,6 +1412,8 @@ private class MahjongSceneState {
                 .place(0f, 0f, Layout.PLATE_BACK_Z, yawDeg = 180f)
                 .also { it.setName("back$seat-$index:${tile.displayName}") }
         )
+
+        if (selected) addHighlightEdges(body)
 
         if (seat == 0) {
             // 交互的两个前提缺一不可：碰撞体（几何边界）+ 可交互组件（交互开关）。
@@ -963,6 +1434,26 @@ private class MahjongSceneState {
     }
 
     /**
+     * 选中牌的**边缘高亮**：四条竖边各贴一根细杆。
+     *
+     * 杆宽 2.2mm、棱线处只凸出约 1.1mm，因此只看得到一圈亮边，不会糊住牌面；
+     * 杆高与牌高相同（网格以牌体中心为原点，故局部 y = 0 即可对齐）。
+     */
+    private fun addHighlightEdges(body: Entity) {
+        val hw = Layout.TILE_W / 2f
+        val hd = Layout.TILE_D / 2f
+        for (sx in floatArrayOf(-1f, 1f)) {
+            for (sz in floatArrayOf(-1f, 1f)) {
+                body.addChild(
+                    ModelEntity(highlightEdgeMesh, highlightMaterial)
+                        .place(sx * hw, 0f, sz * hd)
+                        .also { it.setName("hl${if (sx < 0) "L" else "R"}${if (sz < 0) "B" else "F"}") }
+                )
+            }
+        }
+    }
+
+    /**
      * 副露（吃/碰/明杠/暗杠）：平放、面朝上，横向排在牌墙与手牌之间。
      *
      * 没有这一步的话，碰完只是手牌少了两张，玩家看不到任何结果，看起来像"功能没实现"。
@@ -972,6 +1463,7 @@ private class MahjongSceneState {
         val melds = game.melds[seat]
         val signature = melds.map { meld -> meld.tiles.map { it.index } }
         if (signature == meldSignature[seat]) return
+        val previous = meldSignature[seat]
         meldSignature[seat] = signature
         root.destroyChildren()
 
@@ -979,12 +1471,25 @@ private class MahjongSceneState {
         val gaps = (melds.size - 1).coerceAtLeast(0)
         val slots = total + gaps
         var slot = 0
-        for (meld in melds) {
+        for ((meldIndex, meld) in melds.withIndex()) {
+            // 暗杠要"盖起来"（显示牌背）以区别明杠/补杠（都亮牌面）
+            val faceUp = meld !is Meld.AnGang
+            // 新增或由碰转杠的杠：四张牌"弹起后落回"，看得出刚杠了
+            val isNewGang = (meld is Meld.Gang || meld is Meld.AnGang) &&
+                meldIndex == melds.lastIndex &&
+                previous?.lastOrNull() != meld
             for (tile in meld.tiles) {
                 val x = (slot - (slots - 1) / 2f) * Layout.STEP
-                root.addChild(
-                    makeFlatFacedTile("meld$seat-$slot:${tile.displayName}", tile, x, 0f)
-                )
+                val entity = makeFlatFacedTile("meld$seat-$slot:${tile.displayName}", tile, x, 0f, faceUp = faceUp)
+                root.addChild(entity)
+                if (isNewGang) {
+                    val base = entity.components[TransformComponent::class.java]?.position
+                    if (base != null) {
+                        entity.components[TransformComponent::class.java]
+                            ?.setPosition(Vector3(base.x, base.y + JUMP_LIFT, base.z))
+                        dropJumps += DropJump(entity, SystemClock.elapsedRealtime(), base, JUMP_LIFT)
+                    }
+                }
                 slot++
             }
             slot++ // 牌组之间留一格空隙，便于区分吃/碰/杠
@@ -1000,12 +1505,17 @@ private class MahjongSceneState {
         return makeFlatFacedTile("river$seat-$index:${tile.displayName}", tile, x, z)
     }
 
-    /** 平放的牌 + 朝上的牌面（牌面平面绕 X 轴 -90°，法线朝 +Y），并做入场缩放动画。 */
-    private fun makeFlatFacedTile(name: String, tile: Tile, x: Float, z: Float): Entity {
+    /**
+     * 平放的牌 + 朝上的牌面（牌面平面绕 X 轴 -90°，法线朝 +Y），并做入场缩放动画。
+     *
+     * @param faceUp false = **盖起来显示牌背**（暗杠用，以区别亮牌面的明杠/补杠）
+     */
+    private fun makeFlatFacedTile(name: String, tile: Tile, x: Float, z: Float, faceUp: Boolean = true): Entity {
         val body = ModelEntity(flatTileMesh, handBodyMaterial)
             .place(x, Layout.flatTileY, z)
             .also { it.setName(name) }
-        faceMaterialFor(tile)?.let { material ->
+        val plateMaterial = if (faceUp) faceMaterialFor(tile) else backMaterial
+        plateMaterial?.let { material ->
             body.addChild(
                 ModelEntity(facePlateMesh, material)
                     .place(0f, Layout.TILE_D / 2f + 0.0005f, 0f, pitchDeg = -90f)
@@ -1032,9 +1542,15 @@ private class MahjongSceneState {
         }
     }
 
-    /** 销毁全部子实体（只 detach 不够，会留下孤儿与资源引用）。 */
+    /**
+     * 销毁全部子实体。
+     *
+     * **必须 `recursively = true`**：牌体上挂着牌面片/牌背片这个子实体，
+     * 非递归销毁会把子实体变成孤儿留在世界里 —— 实测现象就是
+     * "牌打出去后，那张贴图还在原地"。
+     */
     private fun Entity.destroyChildren() {
-        getChildren().forEach { it.destroy() }
+        getChildren().forEach { it.destroy(recursively = true) }
     }
 
     /**
@@ -1051,6 +1567,106 @@ private class MahjongSceneState {
         if (game.winner != null) playSound(SoundKind.WIN)
     }
 
+    /**
+     * 「准备」开关 —— **没准备前不能发牌**。
+     *
+     * 发牌本身是规则层在 `MahjongGame` 构造时完成的（涉及 108 牌墙、庄14/闲13、测试都依赖它），
+     * 所以这里从**表现层**收口：未准备时场景**不渲染任何手牌**、牌墙保持满的 55 张，
+     * 看起来就是"还没发牌"；点准备后重置四家手牌签名让其重建。每局 `restart()` 会把
+     * ready 置回 false，因此新一局也从"未发牌"开始。
+     */
+    fun setReady(value: Boolean) {
+        if (value == isReady) return
+        isReady = value
+        // 点准备 → 记录发牌动画起点（逐张出现，约 0.84s）；退回未准备 → 关掉发牌窗口
+        dealStartMs = if (value) SystemClock.elapsedRealtime() else Long.MIN_VALUE
+        // 新一局的换三张/定缺都还没发生，把上一帧状态对齐，避免误触发飞牌/标记动画
+        swapWasCommitted = lastGame?.isSwapCommitted ?: false
+        voidWasChosen = lastGame?.isVoidChosen ?: false
+        for (i in handSignature.indices) handSignature[i] = null
+        // 一次到位：削牌（syncWall）+ 重新居中（layoutWallSeats）；夹角由 LaunchedEffect(ready)
+        // 里的 animateWallTilt 负责，两者都只写各自的分量，互不覆盖
+        layoutWallSeats(lastGame)
+    }
+
+    /**
+     * 按当前状态重摆四面牌墙的**水平位置**，让可见部分始终居中。
+     *
+     * - **未准备**：每家 27 张 → `shownStacks = 14` 摞（整副居中）
+     * - **准备后**：按段长 `WALL_SIZE[k]`（14/14/14/13）→ `ceil(size/2)` 摞（14→7、13→7）
+     *
+     * 可见摞数变了就必须重算 x，否则从 27 张（14 摞）切到 14 张（7 摞）后牌墙会偏在一边。
+     * **只写 position**（`setPosition`），不碰欧拉角 —— 牌墙 20° 夹角由 `applyWallTilt`
+     * 写在 `wallRoots` 上，而这里动的是它的子实体，两者互不覆盖。
+     */
+    private fun layoutWallSeats(game: MahjongGame?) {
+        if (!resourcesCreated) return
+        val openingSeat = game?.openingSeat ?: 0
+        val key = "${if (isReady) 1 else 0}:$openingSeat"
+        if (key == lastWallLayoutKey) return
+        lastWallLayoutKey = key
+
+        val order = (0 until 4).map { (openingSeat + it) % 4 }
+        for (k in order.indices) {
+            val seat = order[k]
+            val size = if (isReady) Layout.WALL_SIZE[k] else Layout.WALL_ENTITIES_BY_SEAT[seat]
+            val shownStacks = (size + 1) / 2 // ceil(size/2)
+            val row = wallTileEntities[seat] ?: continue
+            for (i in row.indices) {
+                val entity = row[i] ?: continue
+                val stack = i / 2
+                val layer = i % 2
+                val x = (stack - (shownStacks - 1) / 2f) * Layout.STEP
+                val y = Layout.flatTileY + layer * Layout.TILE_D
+                entity.components[TransformComponent::class.java]
+                    ?.setPosition(Vector3(x, y, 0f))
+            }
+        }
+    }
+
+    /**
+     * 换三张选中态：更新选中集合，并强制下次 `sync` 重建 0 号手牌。
+     *
+     * 选中的牌会**抬高 1/3 牌高**、**四条竖边加亮杆**，让玩家一眼看出哪三张要换出。
+     */
+    fun setSwapSelection(tiles: List<Tile>) {
+        val selected = tiles.map { it.index }.toSet()
+        if (selected == swapSelected) return
+        swapSelected = selected
+        handSignature[0] = null
+    }
+
+    /**
+     * 把两个 HUD 面板挂到锚点上（面板由 `SpatialView(attachments = ...)` 创建）。
+     *
+     * 必须在 `build()` 之后调用（此时锚点才存在）；挂完立刻强刷一次，拿到正确首屏文案。
+     */
+    fun attachPanels(info: Entity?, dock: Entity?) {
+        info?.let {
+            infoPanelEntity = it
+            infoAnchor?.addChild(it)
+        }
+        dock?.let {
+            dockPanelEntity = it
+            dockAnchor?.addChild(it)
+        }
+        lastPanelRefreshMs = 0L
+        refreshPanels(force = true)
+    }
+
+    /**
+     * 面板刷新（占位）。
+     *
+     * 官方 Caution 说"改 content 不会自动刷新"，但本 SDK 的 `AttachmentPanelComponent.content`
+     * 是 `View?`（没有 Compose 版 `content { }` 重置口）。因此改用**状态驱动**：
+     * `InfoPanelContent` / `DockPanelContent` 内部读 `TableState.revision` 并自带 300ms 自刷新，
+     * 视图会随 Compose 状态自动重组 —— 不需要在这里重置 content。
+     *
+     * 保留这个空实现只为让驱动循环的调用点无需改动。
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun refreshPanels(force: Boolean = false) = Unit
+
     /** 拖拽没拖够时，让玩家手牌回到原始位置（强制下次 sync 重建）。 */
     fun resetPlayerHandLayout() {
         handSignature[0] = null
@@ -1062,6 +1678,11 @@ private class MahjongSceneState {
         root = null
         runCatching { sounds?.release() }
         sounds = null
+        // 面板实体随 root 一起销毁，这里只丢引用（避免留下已销毁实体的句柄）
+        infoPanelEntity = null
+        dockPanelEntity = null
+        infoAnchor = null
+        dockAnchor = null
         // build() 可能中途失败，只在确实创建过资源后才释放
         if (!resourcesCreated) return
         resourcesCreated = false
@@ -1070,6 +1691,7 @@ private class MahjongSceneState {
             flatTileMesh, standTileMesh, facePlateMesh, diceMesh, dicePipMesh,
             feltTexture, woodTexture, backTexture,
             feltMaterial, edgeMaterial, brassMaterial, handBodyMaterial, diceBodyMaterial, backMaterial,
+            highlightEdgeMesh, highlightMaterial,
             handTileShape, handTilePhysics,
         ).forEach { it.close() }
         faceMaterials.values.forEach { it.close() }
@@ -1080,6 +1702,11 @@ private class MahjongSceneState {
         dicePipMaterials.clear()
         dicePipTextures.forEach { it.close() }
         dicePipTextures.clear()
+        // 定缺标记的网格与各花色材质
+        voidMarkerMaterials.values.forEach { it.close() }
+        voidMarkerMaterials.clear()
+        voidMarkerMesh?.close()
+        voidMarkerMesh = null
         diceRoot = null
     }
 

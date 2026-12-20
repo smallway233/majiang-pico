@@ -1,5 +1,6 @@
 package com.example.mahjongtable.p4f2c9a17.game.rules
 
+import com.example.mahjongtable.p4f2c9a17.game.model.Suit
 import com.example.mahjongtable.p4f2c9a17.game.model.Tile
 
 /**
@@ -7,14 +8,18 @@ import com.example.mahjongtable.p4f2c9a17.game.model.Tile
  *
  * 纯函数、无状态、不依赖 Android，可在 JVM 上单元测试。
  *
- * 胡牌牌型（136 张、无花牌）：
- * - 标准型：4 组面子（顺子/刻子）+ 1 对将
+ * 成都血战到底的胡牌牌型（108 张、无字牌、无花牌）：
+ * - 标准型：4 组面子（顺子/刻子/杠）+ 1 对将
  * - 七对：7 个互不相同的对子
+ * - **附加前提**：缺门已打完，即整副牌（含副露）只剩**两门以内**花色
  */
 object HandRules {
 
-    /** 牌型总数：27 张数字牌 + 7 张字牌。 */
+    /** 计数数组长度（含字牌位，血战里字牌恒为 0；保持 34 以兼容既有数组分配）。 */
     const val TYPE_COUNT = 34
+
+    /** 血战到底实际可玩的牌型数：27 张数字牌（无字牌）。 */
+    const val PLAYABLE_TYPE_COUNT = 27
 
     /** 标准胡牌需要的张数：4 组面子 + 1 对将。 */
     const val WINNING_SIZE = 14
@@ -39,14 +44,22 @@ object HandRules {
         return hasFourSetsAndPair(counts)
     }
 
-    /** 七对：恰好 7 个对子（每种牌型出现且仅出现 2 次）。 */
+    /**
+     * 七对：7 个对子。
+     *
+     * 某种牌出现 **4 次**时算两对（即"龙七对"），因此这里一并接受，
+     * 用 [isLongSevenPairs] 区分是否为龙七对。
+     */
     fun isSevenPairs(counts: IntArray): Boolean {
         if (counts.sum() != WINNING_SIZE) return false
         var pairs = 0
         for (count in counts) {
-            if (count == 0) continue
-            if (count != 2) return false
-            pairs++
+            when (count) {
+                0 -> Unit
+                2 -> pairs++
+                4 -> pairs += 2
+                else -> return false
+            }
         }
         return pairs == 7
     }
@@ -98,16 +111,18 @@ object HandRules {
 
     /**
      * 听牌判定：给 13 张手牌，返回所有能让它胡牌的牌型（已按 index 排序、去重）。
+     *
+     * 血战到底口径：只考虑 27 种数字牌，且必须满足**两门以内**（缺门已打完）才叫听。
      * 若手牌本身已经胡牌，返回空列表。
      */
     fun winningWaits(hand: Collection<Tile>): List<Tile> {
         if (hand.size != WINNING_SIZE - 1) return emptyList()
         val counts = toCounts(hand)
-        return (0 until TYPE_COUNT)
+        return (0 until PLAYABLE_TYPE_COUNT)
             .asSequence()
             .filter { counts[it] < 4 } // 牌池里还剩这张牌才可能摸到
             .map { Tile.fromIndex(it) }
-            .filter { isWinningHand(hand + it) }
+            .filter { isBloodWinningHand(hand + it) }
             .distinctBy { it.index }
             .sortedBy { it.index }
             .toList()
@@ -117,34 +132,49 @@ object HandRules {
     fun isTenpai(hand: Collection<Tile>): Boolean = winningWaits(hand).isNotEmpty()
 
     /**
-     * 单张牌能否和手牌组成顺子/刻子，返回可用的另外两张（用于吃/碰判定）。
-     * 只返回手牌里实际存在的组合。
+     * 缺门约束下的听牌：缺门花色还没打干净，就不算听（不能胡）。
+     *
+     * @param voidSuit 该玩家定的缺门；null 表示还没定缺（不做限制）
      */
-    fun chiOptions(hand: Collection<Tile>, tile: Tile): List<Pair<Tile, Tile>> {
-        if (tile.isHonor) return emptyList()
-        val counts = toCounts(hand)
-        val options = mutableListOf<Pair<Tile, Tile>>()
-        val r = tile.rank
-        // (r-2, r-1)
-        if (r >= 3) {
-            val a = Tile(tile.suit, r - 2)
-            val b = Tile(tile.suit, r - 1)
-            if (counts[a.index] > 0 && counts[b.index] > 0) options += a to b
-        }
-        // (r-1, r+1)
-        if (r in 2..8) {
-            val a = Tile(tile.suit, r - 1)
-            val b = Tile(tile.suit, r + 1)
-            if (counts[a.index] > 0 && counts[b.index] > 0) options += a to b
-        }
-        // (r+1, r+2)
-        if (r <= 7) {
-            val a = Tile(tile.suit, r + 1)
-            val b = Tile(tile.suit, r + 2)
-            if (counts[a.index] > 0 && counts[b.index] > 0) options += a to b
-        }
-        return options
+    fun isTenpai(hand: Collection<Tile>, voidSuit: Suit?): Boolean {
+        if (voidSuit != null && hand.any { it.suit == voidSuit }) return false
+        return isTenpai(hand)
     }
+
+    /**
+     * 整副牌（含副露）是否只剩**两门以内**花色 —— 血战到底胡牌的附加前提，
+     * 也就是"缺门已经打完"。
+     */
+    fun hasAtMostTwoSuits(tiles: Collection<Tile>): Boolean =
+        tiles.asSequence().map { it.suit }.distinct().count() <= 2
+
+    /** 胡牌判定 + 两门前提（血战到底的完整胡牌条件）。 */
+    fun isBloodWinningHand(tiles: Collection<Tile>): Boolean =
+        isWinningHand(tiles) && hasAtMostTwoSuits(tiles)
+
+    /**
+     * 是否全部由**刻子**组成（碰碰胡的暗手部分）。
+     *
+     * 副露在血战里只可能是碰/杠（不能吃），天然都是刻子，因此只需检查暗手：
+     * 任选一个对子做将后，剩余每种牌的张数都必须是 3 的倍数。
+     */
+    fun isAllTriplets(counts: IntArray): Boolean {
+        for (i in counts.indices) {
+            if (counts[i] < 2) continue
+            val rest = counts.copyOf()
+            rest[i] -= 2
+            if (rest.all { it % 3 == 0 }) return true
+        }
+        return false
+    }
+
+    /** 龙七对：七对且其中至少一种牌出现 4 次（一个四张算两对）。 */
+    fun isLongSevenPairs(counts: IntArray): Boolean =
+        isSevenPairs(counts) && counts.any { it == 4 }
+
+    /** 清一色：整副牌只有一种花色。 */
+    fun isPureOneSuit(tiles: Collection<Tile>): Boolean =
+        tiles.isNotEmpty() && tiles.asSequence().map { it.suit }.distinct().count() == 1
 
     /** 手里是否有两张与 [tile] 相同（可碰）。 */
     fun canPeng(hand: Collection<Tile>, tile: Tile): Boolean = toCounts(hand)[tile.index] >= 2

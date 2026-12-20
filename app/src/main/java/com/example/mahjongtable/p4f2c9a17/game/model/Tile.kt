@@ -62,7 +62,13 @@ data class Tile(val suit: Suit, val rank: Int) : Comparable<Tile> {
         /** 由 0..33 的索引还原牌型。 */
         fun fromIndex(index: Int): Tile = allTypes()[index]
 
-        /** 一副完整的 136 张牌（每种牌型 4 张）。 */
-        fun fullWall(): List<Tile> = allTypes().flatMap { tile -> List(4) { tile } }
+        /**
+         * **成都血战到底的 108 张牌墙**：万/筒/条 各 1-9、每种 4 张，**无风无花**（不含字牌）。
+         *
+         * 108 = 27 种数字牌 × 4。
+         */
+        fun sichuanWall(): List<Tile> = allTypes()
+            .filter { !it.isHonor }
+            .flatMap { tile -> List(4) { tile } }
     }
 }
