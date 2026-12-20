@@ -210,19 +210,16 @@ fun HomeVolume() {
  */
 @Composable
 private fun AiGameScreen() {
-    // 进游戏的加载门：
-    //   1) 先让出**一帧**，把加载指示画出来（否则 build() 在主线程跑 1~2s，UI 冻结无反馈）
-    //   2) 再挂载场景触发 build()
-    //   3) build() 完成 → onBuilt() 撤掉加载指示
-    // 用状态门而不是写死延时（项目里当初为这个加过 1.5s delay，合并双窗口时已删）
+    // 状态门：先让出**一帧**让 Compose 把本屏画完，再挂载场景触发 build()
+    // （build() 在主线程跑 1~2s，这是 SDK 限制，无法在期间刷新 UI）
     var sceneMounted by remember { mutableStateOf(false) }
-    var building by remember { mutableStateOf(true) }
-
     LaunchedEffect(Unit) {
-        withFrameNanos { } // 挂起到下一帧：加载指示先渲染出第一帧，再开始建场景
+        withFrameNanos { }
         sceneMounted = true
     }
 
+    // 加载指示用 **3D 发财牌在桌面正中央自转**（见 MahjongTableScene.buildLoadSpinner），
+    // 不再放任何 2D 窗口浮层 —— 用户明确要求"进游戏加载不要用窗口"
     Box(modifier = Modifier.fillMaxSize()) {
         if (sceneMounted) {
             MahjongTableScene(
@@ -232,44 +229,7 @@ private fun AiGameScreen() {
                 onRoundOver = TableState::restart,
                 // 换三张选中的牌 → 3D 里抬高 1/3 牌高 + 四边亮杆
                 swapSelected = TableState.swapPick,
-                onBuilt = { building = false },
             )
         }
-        if (building) {
-            // 加载指示本身**不铺满窗口**（wrapContentSize 居中），避免吃掉空间射线
-            LoadingIndicator(Modifier.wrapContentSize(Alignment.Center))
-        }
-    }
-}
-
-/**
- * 进游戏的加载指示。
- *
- * 约束：**不能用 `fillMaxSize` / `fillMaxWidth`** —— 会把 2D View 撑到整窗，
- * 进而截断空间射线（点手牌没反应）。因此这里尺寸完全由内容决定，
- * 再用 `wrapContentSize(Alignment.Center)` 只做"居中偏移"，不改变自身大小。
- */
-@Composable
-private fun LoadingIndicator(modifier: Modifier = Modifier) {
-    var dots by remember { mutableStateOf(0) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(420)
-            dots = (dots + 1) % 4
-        }
-    }
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(26.dp))
-            .background(PicoTheme.colorScheme.fillPrimary)
-            .padding(horizontal = 44.dp, vertical = 30.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Text(
-            "正在摆好牌桌" + ".".repeat(dots + 1),
-            style = PicoTheme.typography.titleLarge,
-        )
-        Spacer(Modifier.height(10.dp))
-        Text("四家的牌墙与手牌就位中", style = PicoTheme.typography.bodyMedium)
     }
 }

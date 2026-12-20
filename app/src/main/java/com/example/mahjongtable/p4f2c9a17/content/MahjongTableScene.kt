@@ -71,8 +71,10 @@ private const val JUMP_MS = 360L
 /** 定缺标记停留时长与缩小消失时长。 */
 private const val VOID_MARKER_MS = 1400L
 private const val VOID_MARKER_FADE_MS = 320L
-/** 发牌：每张牌间隔（毫秒）。与 setup 分支 120ms 的 tick 配合 → 14 张约 0.84s（1s 内）。 */
-private const val DEAL_TILE_MS = 55f
+/** 发牌：每**组**的间隔（毫秒）。手牌**四张四张**地多起来（对应麻将"每次拿两墩 = 4 张"）。 */
+private const val DEAL_GROUP_MS = 250f
+/** 发牌：一组几张。 */
+private const val DEAL_GROUP_SIZE = 4
 /** 发牌：四家之间的错开，让发牌有先后感。 */
 private const val DEAL_SEAT_STAGGER_MS = 36L
 
@@ -189,6 +191,19 @@ fun MahjongTableScene(
         scene.animateWallTilt(if (ready) Layout.WALL_TILT_READY else 0f)
         // 未准备前不发牌（四家手牌不渲染），准备后才把已发的牌显示出来
         scene.setReady(ready)
+    }
+
+    // 加载/待机：发财牌在 3D 桌面正中央自转（**不用 2D 窗口**）。
+    // 只在未准备时转；点准备后本 effect 因 key(ready) 变化被取消 → 自动停。
+    LaunchedEffect(ready) {
+        if (ready) {
+            scene.setLoadSpinnerVisible(false)
+        } else {
+            while (true) {
+                scene.rotateLoadSpinner(6f) // 6°/32ms ≈ 187°/s
+                delay(32)
+            }
+        }
     }
 
     // 对局驱动：准备后先掷骰子定庄，再轮到玩家时等待输入，否则由 AI 摸打；每步后把状态同步到 3D 场景
@@ -457,6 +472,9 @@ private class MahjongSceneState {
     private var voidWasChosen = false
     /** 上一帧的抢杠挂起状态（进入/解除各打一条日志，便于定位复现）。 */
     private var robWasPending = false
+    /** 加载/待机指示：发财牌漂在桌面正中央自转（**3D，不用 2D 窗口**）。 */
+    private var loadSpinner: Entity? = null
+    private var loadSpinnerYaw = 0f
 
     private class SwapFlyState(
         val startMs: Long,
@@ -664,6 +682,8 @@ private class MahjongSceneState {
         // 5. 骰子容器：桌面中心的空位（四家牌河还没铺到这里）
         diceRoot = Entity().also { it.setName("diceRoot") }.place(0f, 0f, 0f)
         sceneRoot.addChild(diceRoot!!)
+        // 加载/待机指示：发财牌漂在桌面正中央（未准备时可见，点准备后隐藏）
+        buildLoadSpinner(sceneRoot)
 
         // 5.5 HUD 挂载面板的锚点（信息面板在牌桌上方悬浮、dock 面板在玩家侧桌沿）
         //    注意：面板是世界空间里的**小区域**、不带碰撞体，因此不会截断空间射线 ——
@@ -1334,11 +1354,12 @@ private class MahjongSceneState {
     }
 
     /**
-     * 发牌逐张出现：把这家手牌的**可见数量**按时间推进（不重建实体，只切可见性）。
+     * 发牌逐**组**出现：把这家手牌的**可见数量**按时间推进（不重建实体，只切可见性）。
      *
      * - 不在发牌窗口内（`dealStartMs == MIN_VALUE`）→ 全显
-     * - 发牌窗口内：`elapsed = now - dealStartMs - 座位错开`，每 [DEAL_TILE_MS] 暴露一张
-     *   → 14 张约 0.84s（1s 内），四家有 [DEAL_SEAT_STAGGER_MS] 的先后错开
+     * - 发牌窗口内：**四张一组**地出现 —— 组数 = `floor(elapsed / DEAL_GROUP_MS) + 1`，
+     *   可见数 = `组数 × 4`（末组补齐到 `count`）。14 张 = 4 组 ≈ 0.75s + 座位错开，**1s 内出完**
+     * - 四家有 [DEAL_SEAT_STAGGER_MS] 的先后错开，看起来像"按顺序发牌"
      * - 新露出的牌补一个 [playPopIn]；隐藏与露出都要同步子实体（牌面片/牌背片/亮杆），
      *   否则贴图会留在原地（本项目已踩过）
      */
@@ -1348,7 +1369,12 @@ private class MahjongSceneState {
             count
         } else {
             val elapsed = now - dealStartMs - seat * DEAL_SEAT_STAGGER_MS
-            if (elapsed <= 0f) 0 else ((elapsed / DEAL_TILE_MS).toInt() + 1).coerceIn(0, count)
+            if (elapsed <= 0f) {
+                0
+            } else {
+                val groups = (elapsed / DEAL_GROUP_MS).toInt() + 1
+                (groups * DEAL_GROUP_SIZE).coerceIn(0, count)
+            }
         }
         val children = root.getChildren()
         for (i in children.indices) {
@@ -1568,6 +1594,56 @@ private class MahjongSceneState {
     }
 
     /**
+     * 加载/待机指示：一张**发财**牌漂在桌面正中央，由外层 ticker 驱动自转。
+     *
+     * 用 3D 实体而不是 2D 窗口浮层 —— 用户明确要求"进游戏加载不要用窗口"，
+     * 而且 3D 实体不带碰撞体、不截断空间射线。
+     * 只在**未准备**时可见（此时桌上没手牌，正中央正好是空的）。
+     */
+    private fun buildLoadSpinner(parent: Entity) {
+        val body = ModelEntity(standTileMesh, handBodyMaterial)
+            .also { it.setName("loadSpinner") }
+        // 发财 = HONOR rank 6 → faces/green.png（字牌素材里就有）
+        faceMaterialFor(Tile(Suit.HONOR, 6))?.let { material ->
+            body.addChild(
+                ModelEntity(facePlateMesh, material)
+                    .place(0f, 0f, Layout.PLATE_Z)
+                    .also { it.setName("loadSpinnerFace") },
+            )
+        }
+        body.addChild(
+            ModelEntity(facePlateMesh, backMaterial)
+                .place(0f, 0f, Layout.PLATE_BACK_Z, yawDeg = 180f)
+                .also { it.setName("loadSpinnerBack") },
+        )
+        // 漂在桌面正中央、离桌 8cm
+        body.components[TransformComponent::class.java]
+            ?.setPosition(Vector3(0f, Layout.standTileY + 0.08f, 0f))
+        parent.addChild(body)
+        loadSpinner = body
+        setLoadSpinnerVisible(!isReady)
+    }
+
+    /** 显示/隐藏加载牌（连同它的牌面片/牌背片子实体一起切，避免贴图残留）。 */
+    fun setLoadSpinnerVisible(visible: Boolean) {
+        val entity = loadSpinner ?: return
+        val model = entity.components[ModelComponent::class.java] ?: return
+        if (model.isVisible != visible) model.isVisible = visible
+        entity.getChildren().forEach { child ->
+            val cm = child.components[ModelComponent::class.java] ?: return@forEach
+            if (cm.isVisible != visible) cm.isVisible = visible
+        }
+    }
+
+    /** 让加载牌自转（每 tick 调一次；实体未建好时安全 no-op）。 */
+    fun rotateLoadSpinner(deg: Float) {
+        val entity = loadSpinner ?: return
+        loadSpinnerYaw = (loadSpinnerYaw + deg) % 360f
+        entity.components[TransformComponent::class.java]
+            ?.setEulerAngles(EulerAngles(0f, loadSpinnerYaw, 0f))
+    }
+
+    /**
      * 「准备」开关 —— **没准备前不能发牌**。
      *
      * 发牌本身是规则层在 `MahjongGame` 构造时完成的（涉及 108 牌墙、庄14/闲13、测试都依赖它），
@@ -1578,7 +1654,8 @@ private class MahjongSceneState {
     fun setReady(value: Boolean) {
         if (value == isReady) return
         isReady = value
-        // 点准备 → 记录发牌动画起点（逐张出现，约 0.84s）；退回未准备 → 关掉发牌窗口
+        // 点准备 → 收起中央的加载牌 + 记录发牌动画起点（四张四张出现）；退回未准备 → 反向
+        setLoadSpinnerVisible(!value)
         dealStartMs = if (value) SystemClock.elapsedRealtime() else Long.MIN_VALUE
         // 新一局的换三张/定缺都还没发生，把上一帧状态对齐，避免误触发飞牌/标记动画
         swapWasCommitted = lastGame?.isSwapCommitted ?: false
@@ -1707,6 +1784,7 @@ private class MahjongSceneState {
         voidMarkerMaterials.clear()
         voidMarkerMesh?.close()
         voidMarkerMesh = null
+        loadSpinner = null
         diceRoot = null
     }
 
