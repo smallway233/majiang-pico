@@ -518,6 +518,15 @@ private class MahjongSceneState {
     private val voidMarkers = mutableListOf<VoidMarker>()
     /** 发牌动画起点；`Long.MIN_VALUE` = 当前不在发牌。 */
     private var dealStartMs = Long.MIN_VALUE
+    /**
+     * 各家手牌**首次构建完成**的时刻 —— 发牌动画按它起算，而不是按点准备的瞬间。
+     *
+     * 为什么必须这样：`syncHand` 在 `handRoots[seat] == null`（分帧构建还没轮到该座位）时
+     * 直接返回；若仍以 `setReady()` 的瞬间为起点，`elapsed` 会一路累积，等座位建好时
+     * `groups * 4` 一次跳满 14 张 —— **表现就是"没有发牌动画、手牌瞬间全出"**。
+     * 从"这张牌真的存在了"才开始数，无论构建多慢动画都完整。
+     */
+    private val seatDealStartMs = LongArray(4) { Long.MIN_VALUE }
     /** 上一帧的换三张/定缺状态，用于检测"刚发生"。 */
     private var swapWasCommitted = false
     private var voidWasChosen = false
@@ -1444,6 +1453,12 @@ private class MahjongSceneState {
             val x = handTileX(i, hand.size, drawnAtEnd)
             root.addChild(makeHandTile(seat, i, hand[i], x))
         }
+        // 本家手牌第一次真的构建出来 → 从这一刻开始数这家的发牌动画
+        // （dealStartMs 只代表"发牌窗口打开"，各家用各自的起点）
+        if (dealStartMs != Long.MIN_VALUE && seatDealStartMs[seat] == Long.MIN_VALUE) {
+            seatDealStartMs[seat] = SystemClock.elapsedRealtime()
+            Log.i(TAG, "deal start seat=$seat stage=$buildStage")
+        }
         applyDealVisibility(seat, root, hand.size)
     }
 
@@ -1460,14 +1475,19 @@ private class MahjongSceneState {
     private fun applyDealVisibility(seat: Int, root: Entity, count: Int) {
         val now = SystemClock.elapsedRealtime()
         val visible = if (dealStartMs == Long.MIN_VALUE) {
-            count
+            count // 窗口已关（未准备 / 点准备后 4 秒已过）→ 全显
         } else {
-            val elapsed = now - dealStartMs - seat * DEAL_SEAT_STAGGER_MS
-            if (elapsed <= 0f) {
-                0
+            val seatStart = seatDealStartMs[seat]
+            if (seatStart == Long.MIN_VALUE) {
+                0 // 该座位手牌尚未构建出来 → 先 0 张，等它建好再从头数（不能拿窗口起点充数）
             } else {
-                val groups = (elapsed / DEAL_GROUP_MS).toInt() + 1
-                (groups * DEAL_GROUP_SIZE).coerceIn(0, count)
+                val elapsed = now - seatStart - seat * DEAL_SEAT_STAGGER_MS
+                if (elapsed <= 0f) {
+                    0
+                } else {
+                    val groups = (elapsed / DEAL_GROUP_MS).toInt() + 1
+                    (groups * DEAL_GROUP_SIZE).coerceIn(0, count)
+                }
             }
         }
         val children = root.getChildren()
@@ -1754,6 +1774,8 @@ private class MahjongSceneState {
         // 点准备 → 收起中央的加载牌 + 记录发牌动画起点（四张四张出现）；退回未准备 → 反向
         setLoadSpinnerVisible(!value)
         dealStartMs = if (value) SystemClock.elapsedRealtime() else Long.MIN_VALUE
+        // 各家起算点等"该家手牌真的建出来"再记（见 seatDealStartMs 注释）
+        for (i in seatDealStartMs.indices) seatDealStartMs[i] = Long.MIN_VALUE
         // 新一局的换三张/定缺都还没发生，把上一帧状态对齐，避免误触发飞牌/标记动画
         swapWasCommitted = lastGame?.isSwapCommitted ?: false
         voidWasChosen = lastGame?.isVoidChosen ?: false
