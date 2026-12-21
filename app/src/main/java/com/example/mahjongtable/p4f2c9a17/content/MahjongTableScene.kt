@@ -338,11 +338,36 @@ private object Layout {
      */
     const val WALL_TOTAL = 55
 
-    /** 四段长度（14+14+14+13 = 55），下标 k 对应 `order[k] = (openingSeat + k) % 4`。 */
-    val WALL_SIZE = intArrayOf(14, 14, 14, 13)
+    /**
+     * 四段长度（**13** + 14 + 14 + 14 = 55），下标 k 对应 `order[k] = (openingSeat + k) % 4`。
+     *
+     * **奇数段（13）必须放第 0 段**（归开门家）：这样"发完牌后只剩一张"的那摞孤张，
+     * 恰好是整面牌墙里**第一张被摸走**的牌 —— 与"从孤张那摞开始摸"一致。
+     * （原来是 `14,14,14,13`，孤张在段尾，反而最后才被摸走，与规则相反。）
+     */
+    val WALL_SIZE = intArrayOf(13, 14, 14, 14)
 
-    /** 各段在剩余牌墙中的起点下标。 */
-    val WALL_PREFIX = intArrayOf(0, 14, 28, 42)
+    /** 各段在剩余牌墙中的起点下标（前缀和：0 / 13 / 27 / 41）。 */
+    val WALL_PREFIX = intArrayOf(0, 13, 27, 41)
+
+    /**
+     * 段内第 [i] 张牌落在第几摞、第几层（0 = 下层、1 = 上层）。
+     *
+     * - **偶数段（14）**：两两成摞 —— `stack = i / 2`、`layer = i % 2`
+     * - **奇数段（13）**：`i = 0` **单独成摞放在段首**，从 `i = 1` 起再两两成摞 ——
+     *   `stack = 1 + (i - 1) / 2`、`layer = (i - 1) % 2`
+     *
+     * **为什么孤张必须落在 `i = 0`**：引擎 `draw()` 从牌墙**头部**正摸（`wall.removeAt(0)`），
+     * `syncWall` 判可见性时段内也是**下标小的先消失** —— 孤张若排在段尾就会变成
+     * "最后一张才被摸走"，与"发完牌从孤张那摞开始摸"完全相反。
+     *
+     * 摞数 = `ceil(size/2)`（13 → 7、14 → 7），两态一致，居中基准相同（见 `layoutWallSeats`）。
+     */
+    fun stackAndLayer(i: Int, size: Int): Pair<Int, Int> {
+        if (size % 2 == 0) return (i / 2) to (i % 2)
+        if (i == 0) return 0 to 0
+        return (1 + (i - 1) / 2) to ((i - 1) % 2)
+    }
 
     /**
      * 每家**未准备时**的牌墙实体数（张）：**28 / 28 / 26 / 26 = 108 张**。
@@ -739,10 +764,11 @@ private class MahjongSceneState {
         // 上下两层叠放；每家张数不同（28/28/26/26），摞数与居中按这家自己算，
         // 全为偶数 → 每摞正好上下两张，不会出现"孤零零一张下层牌"
         val seatCount = Layout.WALL_ENTITIES_BY_SEAT[seat]
-        val seatStacks = seatCount / 2
+        val seatStacks = seatCount / 2 // 28 → 14、26 → 13 摞（未准备态全为偶数段）
         for (i in 0 until seatCount) {
-            val stack = i / 2
-            val layer = i % 2
+            // 与 layoutWallSeats **共用同一套映射**（未准备态 seatCount 为偶数，
+            // 结果与旧的 i/2、i%2 完全一致，108 张整副墙不受影响）
+            val (stack, layer) = Layout.stackAndLayer(i, seatCount)
             val x = (stack - (seatStacks - 1) / 2f) * Layout.STEP
             val y = Layout.flatTileY + layer * Layout.TILE_D
             val entity = ModelEntity(flatTileMesh, handBodyMaterial)
@@ -1741,7 +1767,7 @@ private class MahjongSceneState {
      * 按当前状态重摆四面牌墙的**水平位置**，让可见部分始终居中。
      *
      * - **未准备**：每家 27 张 → `shownStacks = 14` 摞（整副居中）
-     * - **准备后**：按段长 `WALL_SIZE[k]`（14/14/14/13）→ `ceil(size/2)` 摞（14→7、13→7）
+     * - **准备后**：按段长 `WALL_SIZE[k]` = 13、14、14、14 → `ceil(size/2)` 摞（13→7、14→7）
      *
      * 可见摞数变了就必须重算 x，否则从 27 张（14 摞）切到 14 张（7 摞）后牌墙会偏在一边。
      * **只写 position**（`setPosition`），不碰欧拉角 —— 牌墙 20° 夹角由 `applyWallTilt`
@@ -1762,8 +1788,8 @@ private class MahjongSceneState {
             val row = wallTileEntities[seat] ?: continue
             for (i in row.indices) {
                 val entity = row[i] ?: continue
-                val stack = i / 2
-                val layer = i % 2
+                // 与建墙循环**共用同一套映射**（奇数段的孤张在段首 i=0）
+                val (stack, layer) = Layout.stackAndLayer(i, size)
                 val x = (stack - (shownStacks - 1) / 2f) * Layout.STEP
                 val y = Layout.flatTileY + layer * Layout.TILE_D
                 entity.components[TransformComponent::class.java]
