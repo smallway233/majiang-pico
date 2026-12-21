@@ -964,12 +964,20 @@ private class MahjongSceneState {
 
             Phase.DISCARD -> {
                 if (game.selfDrawWin()) return true
-                // 血战：AI 也必须优先打缺门（缺门没清不能碰杠胡）
-                val tile = BasicAi.chooseDiscard(
-                    game.handOf(game.current),
-                    game.melds[game.current],
-                    game.voidSuitOf(game.current),
-                )
+                // AI 主动杠（两个接口都要求 phase == DISCARD，只能在出牌这一步调）：
+                // 暗杠不可抢、自己没听才做；补杠可被抢、场上有听牌对手就放弃 —— 决策都在 AI 里
+                val anKong = BasicAi.bestAnKong(game, game.current)
+                if (anKong != null && game.concealedKong(anKong)) {
+                    playSound(SoundKind.CLAIM)
+                    return true
+                }
+                val buKong = BasicAi.bestBuKong(game, game.current)
+                if (buKong != null && game.addKong(buKong)) {
+                    playSound(SoundKind.CLAIM)
+                    return true
+                }
+                // 血战：AI 缺门优先 + 防守（不打已听对手的听口）
+                val tile = BasicAi.chooseDiscardWithRisk(game, game.current)
                 val ok = game.discard(tile)
                 if (ok) playSound(SoundKind.DISCARD)
                 ok
