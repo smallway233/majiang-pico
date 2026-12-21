@@ -76,11 +76,13 @@ private const val JUMP_MS = 360L
 private const val VOID_MARKER_MS = 1400L
 private const val VOID_MARKER_FADE_MS = 320L
 /** 发牌：每**组**的间隔（毫秒）。手牌**四张四张**地多起来（对应麻将"每次拿两墩 = 4 张"）。 */
-private const val DEAL_GROUP_MS = 250f
+private const val DEAL_GROUP_MS = 400f
 /** 发牌：一组几张。 */
 private const val DEAL_GROUP_SIZE = 4
 /** 发牌：四家之间的错开，让发牌有先后感。 */
-private const val DEAL_SEAT_STAGGER_MS = 36L
+private const val DEAL_SEAT_STAGGER_MS = 80L
+/** 发牌动画总时长（毫秒）：到点后收尾（手牌全显）。14 张 = 4 组 ≈ 1.2s + 座位错开 ≈ 1.5s。 */
+private const val DEAL_TOTAL_MS = 2000L
 
 /** HUD 面板刷新节流：等待分支每 120ms 走一次，全量重建 content 太频繁。 */
 private const val PANEL_REFRESH_MS = 300L
@@ -198,6 +200,11 @@ fun MahjongTableScene(
             scene.advanceBuildStage()
         }
         onBuilt()
+        // 牌面贴图预热：每帧建 2 张（模拟器上约 50ms/张），把首次建贴图的卡顿
+        // 摊在加载阶段，点「准备」后的首帧同步就只剩建实体（很快），发牌动画能立刻开始
+        while (scene.prewarmNextFaceMaterials(2)) {
+            withFrameNanos { }
+        }
     }
 
     // 牌墙倾角：未准备时平行桌沿（0°），准备后与桌沿成 20° 夹角
@@ -521,17 +528,20 @@ private class MahjongSceneState {
     private val dropJumps = mutableListOf<DropJump>()
     /** 定缺标记（浮出 → 缩小消失）。 */
     private val voidMarkers = mutableListOf<VoidMarker>()
-    /** 发牌动画起点；`Long.MIN_VALUE` = 当前不在发牌。 */
-    private var dealStartMs = Long.MIN_VALUE
     /**
-     * 各家手牌**首次构建完成**的时刻 —— 发牌动画按它起算，而不是按点准备的瞬间。
+     * 发牌动画状态。
      *
-     * 为什么必须这样：`syncHand` 在 `handRoots[seat] == null`（分帧构建还没轮到该座位）时
-     * 直接返回；若仍以 `setReady()` 的瞬间为起点，`elapsed` 会一路累积，等座位建好时
-     * `groups * 4` 一次跳满 14 张 —— **表现就是"没有发牌动画、手牌瞬间全出"**。
-     * 从"这张牌真的存在了"才开始数，无论构建多慢动画都完整。
+     * - [dealArmed]：点了准备、等四家手牌全部建好；此时手牌一律隐藏
+     * - [dealStartMs]：四家手牌都建好后的**统一**起算时刻；`Long.MIN_VALUE` = 不在发牌
+     *
+     * **起算点必须在全部手牌建好之后记**：首帧 sync 要同步构建 53 张手牌，
+     * 新牌型首次创建贴图在模拟器上约 200ms/张，整轮要 5~6 秒；若按"某家建好"起算，
+     * 等其余三家建完 elapsed 已超 3 秒 → 可见数量直接跳满 14 张 → 表现为"没有发牌动画"。
      */
-    private val seatDealStartMs = LongArray(4) { Long.MIN_VALUE }
+    private var dealArmed: Boolean = false
+    private var dealStartMs = Long.MIN_VALUE
+    /** 各家上次打日志时的可见张数（只在变化时打一条，避免每 120ms 刷屏）。 */
+    private val dealVisibleLogged = IntArray(4) { -1 }
     /** 上一帧的换三张/定缺状态，用于检测"刚发生"。 */
     private var swapWasCommitted = false
     private var voidWasChosen = false
@@ -1187,6 +1197,8 @@ private class MahjongSceneState {
         }
         // 状态/开门家变了就重摆牌墙（有指纹去重，正常每 tick 只做一次字符串比较）
         layoutWallSeats(game)
+        // 发牌动画：四家手牌全部建好后统一起算，之后每 tick 按"四张一组"推进可见数量
+        advanceDeal()
         // 推进换三张飞牌 / 杠牌下落 / 定缺标记等阶段动画（帧驱动，不阻塞对局）
         advanceAnimations(game)
     }
@@ -1274,9 +1286,6 @@ private class MahjongSceneState {
             if (game.isVoidChosen) spawnVoidMarkers(game, now)
             voidWasChosen = game.isVoidChosen
         }
-        // 发牌动画结束 → 之后手牌直接全显
-        if (dealStartMs != Long.MIN_VALUE && now - dealStartMs > 4000L) dealStartMs = Long.MIN_VALUE
-
         // 抢杠挂起：进入/解除各打一条，logcat 里 grep `robKong` 即可复现定位
         if (game.isRobKongPending != robWasPending) {
             robWasPending = game.isRobKongPending
@@ -1473,11 +1482,7 @@ private class MahjongSceneState {
         }
         val hand = game.handOf(seat)
         val signature = hand.map { it.index }
-        if (signature == handSignature[seat]) {
-            // 手牌没变也要刷新发牌进度：逐张出现靠"可见数量"推进，而不是重建
-            applyDealVisibility(seat, root, hand.size)
-            return
-        }
+        if (signature == handSignature[seat]) return
         handSignature[seat] = signature
         root.destroyChildren()
         if (seat == 0) {
@@ -1492,42 +1497,72 @@ private class MahjongSceneState {
             val x = handTileX(i, hand.size, drawnAtEnd)
             root.addChild(makeHandTile(seat, i, hand[i], x))
         }
-        // 本家手牌第一次真的构建出来 → 从这一刻开始数这家的发牌动画
-        // （dealStartMs 只代表"发牌窗口打开"，各家用各自的起点）
-        if (dealStartMs != Long.MIN_VALUE && seatDealStartMs[seat] == Long.MIN_VALUE) {
-            seatDealStartMs[seat] = SystemClock.elapsedRealtime()
-            Log.i(TAG, "deal start seat=$seat stage=$buildStage")
+    }
+
+    /**
+     * 发牌动画推进：**四家手牌全部建好之后统一起算**，再按时间逐组显示。
+     *
+     * 为什么不能在 `syncHand` 里按"该家手牌建好"起算：
+     * 点准备后的第一帧 `sync` 会同步构建四家共 53 张手牌，其中每个**新牌型**首次创建
+     * `TextureResource` 在模拟器上约 200ms/张 → 整轮阻塞 5~6 秒（主线程冻结、不出帧）。
+     * 如果 0 号座位建好就起算，等其余三家建完时 `elapsed` 已经超过 3 秒，下一次 tick
+     * 算出的可见数量直接跳满 14 张 —— 用户看到的就是"没有发牌动画、手牌瞬间全出"。
+     *
+     * 现在：`dealArmed` 期间手牌一律隐藏；四家都建好后记一次统一的 [dealStartMs]，
+     * 之后每个 tick 按"四张一组 + 座位错开"推进可见数量；超过 [DEAL_TOTAL_MS] 收尾。
+     */
+    private fun advanceDeal() {
+        if (!isReady) return
+        val now = SystemClock.elapsedRealtime()
+        if (dealArmed) {
+            val allBuilt = (0 until 4).all { handRoots[it] != null && handSignature[it] != null }
+            if (allBuilt) {
+                dealArmed = false
+                dealStartMs = now
+                Log.i(TAG, "deal start (all hands built)")
+            }
         }
-        applyDealVisibility(seat, root, hand.size)
+        if (dealStartMs != Long.MIN_VALUE && now - dealStartMs >= DEAL_TOTAL_MS) {
+            dealStartMs = Long.MIN_VALUE
+            Log.i(TAG, "deal done")
+        }
+        for (seat in 0 until 4) {
+            val root = handRoots[seat] ?: continue
+            val count = handSignature[seat]?.size ?: 0
+            applyDealVisibility(seat, root, count, now)
+        }
     }
 
     /**
      * 发牌逐**组**出现：把这家手牌的**可见数量**按时间推进（不重建实体，只切可见性）。
      *
+     * - 未准备 / 等待起算（[dealArmed]）→ 隐藏
      * - 不在发牌窗口内（`dealStartMs == MIN_VALUE`）→ 全显
      * - 发牌窗口内：**四张一组**地出现 —— 组数 = `floor(elapsed / DEAL_GROUP_MS) + 1`，
-     *   可见数 = `组数 × 4`（末组补齐到 `count`）。14 张 = 4 组 ≈ 0.75s + 座位错开，**1s 内出完**
+     *   可见数 = `组数 × 4`（末组补齐到 `count`）。14 张 = 4 组 ≈ 1.2s，四家错开约 1.5s 出完
      * - 四家有 [DEAL_SEAT_STAGGER_MS] 的先后错开，看起来像"按顺序发牌"
      * - 新露出的牌补一个 [playPopIn]；隐藏与露出都要同步子实体（牌面片/牌背片/亮杆），
      *   否则贴图会留在原地（本项目已踩过）
      */
-    private fun applyDealVisibility(seat: Int, root: Entity, count: Int) {
-        val now = SystemClock.elapsedRealtime()
-        val visible = if (dealStartMs == Long.MIN_VALUE) {
-            count // 窗口已关（未准备 / 点准备后 4 秒已过）→ 全显
-        } else {
-            val seatStart = seatDealStartMs[seat]
-            if (seatStart == Long.MIN_VALUE) {
-                0 // 该座位手牌尚未构建出来 → 先 0 张，等它建好再从头数（不能拿窗口起点充数）
-            } else {
-                val elapsed = now - seatStart - seat * DEAL_SEAT_STAGGER_MS
-                if (elapsed <= 0f) {
+    private fun applyDealVisibility(seat: Int, root: Entity, count: Int, now: Long) {
+        val visible = when {
+            !isReady -> count                       // 未准备（此时手牌本就被清空）
+            dealArmed -> 0                          // 等四家手牌全部建好，先不显示
+            dealStartMs == Long.MIN_VALUE -> count  // 发牌结束（或未开始）→ 全显
+            else -> {
+                val elapsed = now - dealStartMs - seat * DEAL_SEAT_STAGGER_MS
+                if (elapsed <= 0L) {
                     0
                 } else {
                     val groups = (elapsed / DEAL_GROUP_MS).toInt() + 1
                     (groups * DEAL_GROUP_SIZE).coerceIn(0, count)
                 }
             }
+        }
+        // 可见张数变化时打一条（每家长度 5 条：0/4/8/12/14），用来验证发牌节奏
+        if (visible != dealVisibleLogged[seat]) {
+            dealVisibleLogged[seat] = visible
+            Log.i(TAG, "deal visible seat=$seat $visible/$count")
         }
         val children = root.getChildren()
         for (i in children.indices) {
@@ -1814,11 +1849,11 @@ private class MahjongSceneState {
     fun setReady(value: Boolean) {
         if (value == isReady) return
         isReady = value
-        // 点准备 → 收起中央的加载牌 + 记录发牌动画起点（四张四张出现）；退回未准备 → 反向
+        // 点准备 → 收起中央的加载牌 + 挂起发牌动画（等四家手牌都建好再统一起算）；退回未准备 → 反向
         setLoadSpinnerVisible(!value)
-        dealStartMs = if (value) SystemClock.elapsedRealtime() else Long.MIN_VALUE
-        // 各家起算点等"该家手牌真的建出来"再记（见 seatDealStartMs 注释）
-        for (i in seatDealStartMs.indices) seatDealStartMs[i] = Long.MIN_VALUE
+        dealArmed = value
+        dealStartMs = Long.MIN_VALUE
+        for (i in dealVisibleLogged.indices) dealVisibleLogged[i] = -1
         // 新一局的换三张/定缺都还没发生，把上一帧状态对齐，避免误触发飞牌/标记动画
         swapWasCommitted = lastGame?.isSwapCommitted ?: false
         voidWasChosen = lastGame?.isVoidChosen ?: false
@@ -1978,6 +2013,27 @@ private class MahjongSceneState {
         }
     }
 
+    /** 牌面材质预热游标（按牌型索引 0..33 推进）。 */
+    private var prewarmIndex = 0
+
+    /**
+     * 预热下一批牌面材质，返回是否还有剩余。
+     *
+     * 首次创建 `TextureResource` 在模拟器上约 50ms/张；若等到点「准备」后的首帧 `sync`
+     * 才一次性建 30 张新牌型贴图，主线程会被卡住 1.5~2 秒（发牌动画起不来）。
+     * 这里在加载阶段每帧建几张把卡顿摊平；即使没预热完就点了准备，也只是剩余几张现建。
+     */
+    fun prewarmNextFaceMaterials(batch: Int = 2): Boolean {
+        if (!resourcesCreated) return false
+        val types = Tile.allTypes()
+        var done = 0
+        while (prewarmIndex < types.size && done < batch) {
+            faceMaterialFor(types[prewarmIndex++])
+            done++
+        }
+        return prewarmIndex < types.size
+    }
+
     /** 把实体摆到父局部空间的指定位置与偏航/俯仰角。 */
     private fun Entity.place(
         x: Float,
@@ -2104,9 +2160,15 @@ private fun faceBitmap(assets: AssetManager, tile: Tile): Bitmap {
             else -> error("白板没有牌面图形")
         }
     }
-    return assets.open("faces/$fileName.png").use { stream ->
+    val decoded = assets.open("faces/$fileName.png").use { stream ->
         requireNotNull(BitmapFactory.decodeStream(stream)) { "无法解码牌面素材 $fileName" }
     }
+    // 素材是 448×627，牌面在 19×27mm 的牌上远不需要这么高分辨率；
+    // 缩到 160×224（5:7）再交给 TextureResource，贴图创建耗时约降一个数量级
+    if (decoded.width == 160 && decoded.height == 224) return decoded
+    val scaled = Bitmap.createScaledBitmap(decoded, 160, 224, true)
+    decoded.recycle()
+    return scaled
 }
 
 /** 牌背贴图：assets/tile_back.png（用户提供的圣诞卡素材），所有牌型共用一张。 */
