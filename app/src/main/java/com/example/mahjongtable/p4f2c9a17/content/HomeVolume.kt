@@ -65,6 +65,8 @@ object TableState {
     fun reset() {
         game = MahjongGame(seed = System.currentTimeMillis())
         ready = false
+        // 换局后手牌整体换掉，旧的勾选下标会错位/越界 → 必须清空
+        swapIndices = emptyList()
         revision++
     }
 
@@ -72,6 +74,8 @@ object TableState {
     fun restart() {
         game = MahjongGame(seed = System.currentTimeMillis())
         ready = false
+        // 同 reset：新一局手牌不同，勾选下标一律作废
+        swapIndices = emptyList()
         revision++
     }
 
@@ -97,27 +101,40 @@ object TableState {
     // ------------------------------------------------------------ 换三张
 
     /**
-     * 玩家正在勾选的换出牌。
+     * 玩家正在勾选的换出牌 —— **按手牌下标（实例），不按牌值**。
+     *
+     * `Tile` 是 `data class`、按值相等：用牌值做集合会把「两张相同的牌」判成一张 ——
+     * 点第二张一万反而命中 `indexOfFirst { it == tile }` 走**移除**分支，选中数不增反减。
+     * 手牌下标唯一，同名牌互不干扰。
      *
      * 引擎的 `selectSwap` **只接受正好 3 张**，所以勾选过程先攒在这里，
      * 凑满 3 张才交给引擎记录。
      */
-    var swapPick by mutableStateOf(emptyList<Tile>())
+    var swapIndices by mutableStateOf(emptyList<Int>())
         private set
 
-    /** 点手牌：在换三张阶段把它加入/移出勾选（最多 3 张）。 */
-    fun toggleSwap(tile: Tile): Boolean {
+    /**
+     * 由下标派生出牌值列表（**允许同名牌重复出现**），供引擎与 HUD 使用。
+     *
+     * 越界下标（手牌变短后）会被 `mapNotNull` 丢掉，天然失效。
+     */
+    val swapPick: List<Tile>
+        get() = swapIndices.mapNotNull { i -> game.handOf(0).getOrNull(i) }
+
+    /** 点手牌：按**手牌下标**加入/移出勾选（最多 3 张）。 */
+    fun toggleSwap(handIndex: Int): Boolean {
         if (game.isSwapCommitted) return false
-        val cur = swapPick.toMutableList()
-        val at = cur.indexOfFirst { it == tile }
+        if (handIndex !in 0 until game.handOf(0).size) return false
+        val cur = swapIndices.toMutableList()
+        val at = cur.indexOf(handIndex)
         if (at >= 0) {
             cur.removeAt(at)
         } else {
             if (cur.size >= SWAP_COUNT) return false
-            cur.add(tile)
+            cur.add(handIndex)
         }
-        swapPick = cur
-        if (cur.size == SWAP_COUNT) game.selectSwap(0, cur)
+        swapIndices = cur
+        if (cur.size == SWAP_COUNT) game.selectSwap(0, swapPick)
         touch()
         return true
     }
@@ -129,7 +146,7 @@ object TableState {
      * 所以这里顺手替三家随机选满，再一次性交收。
      */
     fun commitSwap(): Boolean {
-        if (swapPick.size != SWAP_COUNT) return false
+        if (swapIndices.size != SWAP_COUNT) return false
         for (p in 1 until game.playerCount) {
             if (game.swapSelectionOf(p).size != SWAP_COUNT) {
                 game.selectSwap(p, game.handOf(p).shuffled().take(SWAP_COUNT))
@@ -137,7 +154,7 @@ object TableState {
         }
         val ok = game.commitSwap()
         Log.i("MahjongHud", "commitSwap ok=$ok dir=${game.swapDirection.label}")
-        if (ok) swapPick = emptyList()
+        if (ok) swapIndices = emptyList()
         touch()
         return ok
     }
@@ -227,8 +244,9 @@ private fun AiGameScreen() {
                 ready = TableState.ready,
                 onStateChanged = TableState::touch,
                 onRoundOver = TableState::restart,
-                // 换三张选中的牌 → 3D 里抬高 1/3 牌高 + 四边亮杆
-                swapSelected = TableState.swapPick,
+                // 换三张选中的**手牌下标** → 3D 里抬高 1/3 牌高 + 四边亮杆
+                // （按下标而非牌值：两张同名牌不会被一起高亮）
+                swapIndices = TableState.swapIndices,
             )
         }
     }

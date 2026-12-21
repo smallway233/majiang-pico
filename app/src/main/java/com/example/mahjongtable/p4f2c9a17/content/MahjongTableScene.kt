@@ -102,15 +102,15 @@ fun MahjongTableScene(
     ready: Boolean,
     onStateChanged: () -> Unit = {},
     onRoundOver: () -> Unit = {},
-    /** 换三张阶段已选中要换出的手牌；选中的牌在 3D 里抬高并做边缘高亮。 */
-    swapSelected: List<Tile> = emptyList(),
+    /** 换三张阶段已勾选的**手牌下标**；选中的那张牌在 3D 里抬高并做边缘高亮。 */
+    swapIndices: List<Int> = emptyList(),
     /** 场景构建完成 —— 用于让进游戏时的加载指示在 `build()` 跑完后消失。 */
     onBuilt: () -> Unit = {},
 ) {
     val scene = remember { MahjongSceneState() }
     val context = LocalContext.current
     // 换三张选中变化 → 强制重建 0 号手牌（选中牌抬高 + 边缘高亮）
-    LaunchedEffect(swapSelected) { scene.setSwapSelection(swapSelected) }
+    LaunchedEffect(swapIndices) { scene.setSwapSelection(swapIndices) }
     // @Composable 属性只能在组合上下文里读，必须在 pointerInput 之外取好再捕获
     val converter = LocalPhysicalLengthConverter.current
     val density = LocalDensity.current
@@ -491,7 +491,12 @@ private class MahjongSceneState {
     /** 换三张选中态：牌体四条竖边的细杆网格 + 亮色材质（凸出棱线约 1mm）。 */
     private lateinit var highlightEdgeMesh: MeshResource
     private lateinit var highlightMaterial: UnlitMaterial
-    /** 0 号手牌里已选中要换出的牌型索引；选中的牌抬高 1/3 牌高并做边缘高亮。 */
+    /**
+     * 0 号手牌里已勾选要换出的**手牌下标**集合（**不是牌型索引**）。
+     *
+     * `Tile` 是 data class、值相等 —— 存 `tile.index` 会让**两张同名牌一起亮**；
+     * 手牌下标唯一，只有被点的那张会被抬高 + 描边。
+     */
     private var swapSelected: Set<Int> = emptySet()
     /** 是否已点「准备」。**未准备前不发牌** —— 四家手牌一律不渲染。 */
     private var isReady: Boolean = false
@@ -591,6 +596,13 @@ private class MahjongSceneState {
 
     /** 玩家手牌实体 → 牌型（点选出牌时用实体 UUID 反查）。 */
     private val tileByEntity = mutableMapOf<Long, Tile>()
+    /**
+     * 实体 UUID → **手牌下标**（仅 0 号家）。
+     *
+     * 换三张勾选必须按"实例"追踪：`Tile` 是 data class、值相等，
+     * 只存牌值会把**两张相同的牌判成一张**（点第二张一万反而取消了第一张）。
+     */
+    private val handIndexByEntity = mutableMapOf<Long, Int>()
 
     /** 等待玩家鸣牌的起始时间（超时自动"过"，避免牌局卡死）。 */
     private var claimWaitStartMs = 0L
@@ -1099,9 +1111,13 @@ private class MahjongSceneState {
     fun onPlayerTileTapped(game: MahjongGame, entity: Entity): Boolean {
         // ---- 换三张阶段：点手牌 = 勾选 / 取消勾选要换出的牌 ----
         if (!game.isSetupComplete && !game.isSwapCommitted) {
-            val picked = playerTileFor(entity, game) ?: return false
-            val ok = TableState.toggleSwap(picked)
-            Log.i(TAG, "swap pick ${picked.displayName} ok=$ok picked=${TableState.swapPick.size}")
+            val handIndex = handIndexOf(entity, game) ?: return false
+            val ok = TableState.toggleSwap(handIndex)
+            Log.i(
+                TAG,
+                "swap pick #$handIndex ok=$ok picked=${TableState.swapIndices.size}" +
+                    " (${TableState.swapPick.joinToString("、") { it.displayName }})",
+            )
             return ok
         }
 
@@ -1120,6 +1136,22 @@ private class MahjongSceneState {
             playSound(SoundKind.DISCARD)
         }
         return ok
+    }
+
+    /**
+     * 射线打到的实体 → 玩家的**第几张手牌**（实例下标）。
+     *
+     * 换三张勾选必须用下标：`Tile` 值相等，用牌值会把两张相同牌判成一张。
+     * 先按 UUID 查反查表；查不到再按实体名（`hand0-<index>:<牌名>` / `face0-<index>:...`）兜底。
+     */
+    private fun handIndexOf(entity: Entity, game: MahjongGame): Int? {
+        handIndexByEntity[entity.getUUID()]?.let { return it }
+        val name = entity.getName()
+        if (!name.startsWith("hand0-") && !name.startsWith("face0-")) return null
+        val index = name.substringAfter('-').substringBefore(':').toIntOrNull() ?: return null
+        // 兜底路径要确认这个下标真的属于当前手牌（重建后旧 UUID/旧名可能残留）
+        if (index !in 0 until game.handOf(0).size) return null
+        return index
     }
 
     /**
@@ -1432,7 +1464,10 @@ private class MahjongSceneState {
             if (handSignature[seat]?.isNotEmpty() != false) {
                 root.destroyChildren()
                 handSignature[seat] = emptyList()
-                if (seat == 0) tileByEntity.clear()
+                if (seat == 0) {
+                    tileByEntity.clear()
+                    handIndexByEntity.clear()
+                }
             }
             return
         }
@@ -1445,7 +1480,11 @@ private class MahjongSceneState {
         }
         handSignature[seat] = signature
         root.destroyChildren()
-        if (seat == 0) tileByEntity.clear() // 玩家手牌实体已销毁，反查表必须同步失效
+        if (seat == 0) {
+            // 玩家手牌实体已销毁，反查表必须同步失效
+            tileByEntity.clear()
+            handIndexByEntity.clear()
+        }
         // 刚摸的牌固定在最右侧，与前面已整理的手牌空出半张牌的距离
         val drawnAtEnd = seat == game.current && game.phase == Phase.DISCARD &&
             hand.isNotEmpty() && hand.last() == game.drawnTile
@@ -1535,7 +1574,8 @@ private class MahjongSceneState {
     /** 手牌：立起，正面挂牌面片（牌体素色，花色只在正面）。 */
     private fun makeHandTile(seat: Int, index: Int, tile: Tile, x: Float): Entity {
         // 换三张选中：整张牌抬高 1/3 牌高，并给四条竖边加亮杆（"边缘高亮"）
-        val selected = seat == 0 && tile.index in swapSelected
+        // 换三张选中按**手牌下标**判定 —— 同名牌的另一张不会跟着亮
+        val selected = seat == 0 && index in swapSelected
         val y = Layout.standTileY + if (selected) Layout.TILE_H / 3f else 0f
         val body = ModelEntity(standTileMesh, handBodyMaterial)
             .place(x, y, 0f)
@@ -1569,6 +1609,9 @@ private class MahjongSceneState {
             // 两个实体都要登记，否则点牌面会查不到牌型，表现为"点了没反应"。
             tileByEntity[body.getUUID()] = tile
             face?.let { tileByEntity[it.getUUID()] = tile }
+            // 换三张勾选还要知道"第几张手牌"（实例），否则两张同名牌分不开
+            handIndexByEntity[body.getUUID()] = index
+            face?.let { handIndexByEntity[it.getUUID()] = index }
         }
         return body
     }
@@ -1821,12 +1864,14 @@ private class MahjongSceneState {
     }
 
     /**
-     * 换三张选中态：更新选中集合，并强制下次 `sync` 重建 0 号手牌。
+     * 换三张选中态：更新选中的**手牌下标**，并强制下次 `sync` 重建 0 号手牌。
      *
      * 选中的牌会**抬高 1/3 牌高**、**四条竖边加亮杆**，让玩家一眼看出哪三张要换出。
+     *
+     * **按下标而非牌型索引**：`Tile` 值相等，按 `tile.index` 会让两张同名牌一起亮。
      */
-    fun setSwapSelection(tiles: List<Tile>) {
-        val selected = tiles.map { it.index }.toSet()
+    fun setSwapSelection(indices: List<Int>) {
+        val selected = indices.toSet()
         if (selected == swapSelected) return
         swapSelected = selected
         handSignature[0] = null
