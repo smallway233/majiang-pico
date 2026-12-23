@@ -114,15 +114,24 @@ object HandRules {
      *
      * 血战到底口径：只考虑 27 种数字牌，且必须满足**两门以内**（缺门已打完）才叫听。
      * 若手牌本身已经胡牌，返回空列表。
+     *
+     * @param typeCount 计数牌型数：27 = 无字牌（四川），34 = 含字牌（广东）
+     * @param bloodRules 是否附加「两门以内」前提（需定缺的玩法为 true）
      */
-    fun winningWaits(hand: Collection<Tile>): List<Tile> {
+    fun winningWaits(
+        hand: Collection<Tile>,
+        typeCount: Int = PLAYABLE_TYPE_COUNT,
+        bloodRules: Boolean = true,
+    ): List<Tile> {
         if (hand.size != WINNING_SIZE - 1) return emptyList()
+        if (hand.any { it.index >= typeCount }) return emptyList() // 字牌局外不该出现的牌
         val counts = toCounts(hand)
-        return (0 until PLAYABLE_TYPE_COUNT)
+        return (0 until typeCount)
             .asSequence()
             .filter { counts[it] < 4 } // 牌池里还剩这张牌才可能摸到
             .map { Tile.fromIndex(it) }
-            .filter { isBloodWinningHand(hand + it) }
+            .filter { !bloodRules || isBloodWinningHand(hand + it) }
+            .filter { bloodRules || isWinningHand(hand + it) }
             .distinctBy { it.index }
             .sortedBy { it.index }
             .toList()
@@ -130,6 +139,15 @@ object HandRules {
 
     /** 手牌是否听牌（至少有一张待牌）。 */
     fun isTenpai(hand: Collection<Tile>): Boolean = winningWaits(hand).isNotEmpty()
+
+    /**
+     * 按牌型集/两门前提判定听牌：广东推倒胡用 34 型且不加两门前提。
+     */
+    fun isTenpai(
+        hand: Collection<Tile>,
+        typeCount: Int,
+        bloodRules: Boolean,
+    ): Boolean = winningWaits(hand, typeCount, bloodRules).isNotEmpty()
 
     /**
      * 缺门约束下的听牌：缺门花色还没打干净，就不算听（不能胡）。
@@ -181,4 +199,23 @@ object HandRules {
 
     /** 手里是否有三张与 [tile] 相同（可明杠）。 */
     fun canMingGang(hand: Collection<Tile>, tile: Tile): Boolean = toCounts(hand)[tile.index] >= 3
+
+    /**
+     * [hand] 与 [tile] 组成的全部顺子搭子（吃用），每组是手牌里的两张。
+     *
+     * 只考虑同花色数字牌：顺子 [start, start+1, start+2]（1..7 开头），打出的 tile 必须在其中。
+     */
+    fun chiOptions(hand: Collection<Tile>, tile: Tile): List<Pair<Tile, Tile>> {
+        if (tile.isHonor) return emptyList()
+        val options = mutableListOf<Pair<Tile, Tile>>()
+        for (start in 1..7) {
+            if (tile.rank !in start..start + 2) continue
+            val needed = listOf(start, start + 1, start + 2).filterNot { it == tile.rank }
+            if (needed.size != 2) continue
+            val a = hand.firstOrNull { it.suit == tile.suit && it.rank == needed[0] } ?: continue
+            val b = hand.firstOrNull { it.suit == tile.suit && it.rank == needed[1] } ?: continue
+            options += Pair(a, b)
+        }
+        return options
+    }
 }

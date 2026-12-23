@@ -63,6 +63,14 @@ data class Tile(val suit: Suit, val rank: Int) : Comparable<Tile> {
         fun fromIndex(index: Int): Tile = allTypes()[index]
 
         /**
+         * **标准 136 张牌墙**（广东推倒胡等）：万/筒/条 各 1-9、字牌 7 种，每种 4 张。
+         *
+         * 136 = 34 种牌型 × 4。
+         */
+        fun allWall(): List<Tile> = allTypes()
+            .flatMap { tile -> List(4) { tile } }
+
+        /**
          * **成都血战到底的 108 张牌墙**：万/筒/条 各 1-9、每种 4 张，**无风无花**（不含字牌）。
          *
          * 108 = 27 种数字牌 × 4。

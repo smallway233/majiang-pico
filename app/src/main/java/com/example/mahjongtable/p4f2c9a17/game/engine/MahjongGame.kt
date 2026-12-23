@@ -116,6 +116,8 @@ data class WinRecord(
  * 未完成前 [draw]/[discard]/[selfDrawWin] 都不会推进，UI 层负责驱动这两步。
  */
 class MahjongGame(
+    /** 玩法（决定牌墙、换三张/定缺、能否吃、结束条件等）。 */
+    val mode: GameMode = GameMode.BLOOD_WAR,
     val playerCount: Int = 4,
     seed: Long = 0L,
     /** 指定骰子点数；不传则开局随机掷出（用于复现某一局）。 */
@@ -171,8 +173,9 @@ class MahjongGame(
     /** 换三张方向，每局随机三选一（同 seed 可复现）。 */
     val swapDirection: SwapDirection = SwapDirection.entries[rng.nextInt(SwapDirection.entries.size)]
 
-    /** 牌墙：108 张，无字牌。开局按开牌规则发完后余下的部分。 */
-    val wall: MutableList<Tile> = Tile.sichuanWall().toMutableList()
+    /** 牌墙：按玩法取 108 张（无字牌）或 136 张（含字牌），开局按开牌规则发完后的部分。 */
+    val wall: MutableList<Tile> =
+        (if (mode.wallSize >= 136) Tile.allWall() else Tile.sichuanWall()).toMutableList()
 
     /** 各家手牌（暗手）。 */
     val hands: List<MutableList<Tile>> = List(playerCount) { mutableListOf() }
@@ -246,16 +249,17 @@ class MahjongGame(
     /** 换三张：各家已选但尚未交出的牌。 */
     private val swapSelection: List<MutableList<Tile>> = List(playerCount) { mutableListOf() }
 
-    /** 换三张是否已经完成交收。 */
-    var isSwapCommitted: Boolean = false
-        private set
+    /** 换三张是否已经完成交收（无换三张的玩法视为已完成）。 */
+    private var swapCommitted = false
+
+    val isSwapCommitted: Boolean get() = !mode.hasSwap || swapCommitted
 
     /** 各家定的缺门（null = 还没定）。 */
     private val voidSuit: MutableList<Suit?> = MutableList(playerCount) { null }
 
-    /** 换三张 + 定缺是否都已完成（完成后牌局才真正开始）。 */
-    var isSetupComplete: Boolean = false
-        private set
+    /** 换三张 + 定缺是否都已完成（完成后牌局才真正开始；无前置工序的玩法恒为 true）。 */
+    val isSetupComplete: Boolean
+        get() = isSwapCommitted && isVoidChosen
 
     /** 本轮宣告过「过」的玩家。 */
     private val passed = mutableSetOf<Int>()
@@ -277,6 +281,8 @@ class MahjongGame(
 
     init {
         deal()
+        // 无前置工序的玩法（广东推倒胡）在这里直接进入出牌阶段
+        checkSetup()
     }
 
     // ---------------------------------------------------------------- 开牌
@@ -370,7 +376,7 @@ class MahjongGame(
             hands[target].addAll(outgoing[seat])
         }
         hands.forEach { it.sort() }
-        isSwapCommitted = true
+        swapCommitted = true
         checkSetup()
         return true
     }
@@ -398,23 +404,27 @@ class MahjongGame(
         return true
     }
 
-    /** 四家是否都已定缺。 */
-    val isVoidChosen: Boolean get() = voidSuit.all { it != null }
+    /** 四家是否都已定缺（无定缺的玩法恒为 true）。 */
+    val isVoidChosen: Boolean get() = !mode.hasVoid || voidSuit.all { it != null }
 
     private fun checkSetup() {
-        if (isSetupComplete || !isSwapCommitted || !isVoidChosen) return
-        isSetupComplete = true
+        if (!isSetupComplete || phase != Phase.DRAW) return
         // 开局：庄家手里已经是 14 张，直接进入出牌阶段
         phase = Phase.DISCARD
         current = dealer
     }
 
-    /** 缺门是否已经打干净（手牌与副露里都没有缺门花色）。 */
+    /** 缺门是否已经打干净（手牌与副露里都没有缺门花色）；无定缺的玩法恒为 true。 */
     fun isVoidCleared(player: Int): Boolean {
+        if (!mode.hasVoid) return true
         val suit = voidSuit[player] ?: return false
         if (hands[player].any { it.suit == suit }) return false
         return melds[player].none { meld -> meld.tiles.any { it.suit == suit } }
     }
+
+    /** 当前玩法的胡牌判定：定缺玩法加「两门以内」前提，广东推倒胡用标准胡。 */
+    private fun canWin(tiles: Collection<Tile>): Boolean =
+        if (mode.hasVoid) HandRules.isBloodWinningHand(tiles) else HandRules.isWinningHand(tiles)
 
     // ---------------------------------------------------------------- 基础查询
 
@@ -439,8 +449,9 @@ class MahjongGame(
      */
     fun nextOf(player: Int): Int = (player - 1 + playerCount) % playerCount
 
-    /** 下一位**还没胡**的玩家（血战到底里胡了的退出摸打）。 */
+    /** 下一位行动的玩家。血战到底里胡了的退出摸打；血流成河里胡了的继续玩。 */
     fun nextActive(from: Int): Int {
+        if (mode.continuesAfterWin) return nextOf(from)
         var seat = from
         repeat(playerCount) {
             seat = nextOf(seat)
@@ -458,7 +469,8 @@ class MahjongGame(
      * 供 UI 判断"该不该轮到我"。
      */
     fun isTurnOf(player: Int): Boolean {
-        if (!isSetupComplete || player !in 0 until playerCount || player in winners) return false
+        if (!isSetupComplete || player !in 0 until playerCount) return false
+        if (player in winners && !mode.continuesAfterWin) return false
         return when (phase) {
             // 摸牌与出牌都是"当前玩家自己的回合"
             Phase.DRAW, Phase.DISCARD -> current == player
@@ -467,14 +479,14 @@ class MahjongGame(
         }
     }
 
-    /** [player] 的听牌列表（含缺门与两门前提）；没定缺或缺门没清返回空。 */
+    /** [player] 的听牌列表（含缺门前提）；没定缺或缺门没清返回空。 */
     fun waitsFor(player: Int): List<Tile> {
-        if (player in winners) return emptyList()
+        if (player in winners && !mode.continuesAfterWin) return emptyList()
         if (!isVoidCleared(player)) return emptyList()
         val effective = melds[player].flatMap { it.effectiveTiles }
         val tiles = effective + hands[player]
         if (tiles.size != HandRules.WINNING_SIZE - 1) return emptyList()
-        return HandRules.winningWaits(tiles)
+        return HandRules.winningWaits(tiles, mode.typeCount, bloodRules = mode.hasVoid)
     }
 
     /** [player] 是否听牌（含缺门前提）。 */
@@ -523,7 +535,7 @@ class MahjongGame(
     fun draw(fromTail: Boolean = false): Tile? {
         if (!isSetupComplete) return null
         check(phase == Phase.DRAW) { "当前阶段 $phase 不能摸牌" }
-        if (current in winners) return null
+        if (current in winners && !mode.continuesAfterWin) return null
         if (wall.isEmpty()) {
             phase = Phase.OVER
             return null
@@ -546,11 +558,11 @@ class MahjongGame(
     fun selfDrawWin(): Boolean {
         if (!isSetupComplete || phase != Phase.DISCARD) return false
         val player = current
-        if (player in winners) return false
+        if (player in winners && !mode.continuesAfterWin) return false
         if (!isVoidCleared(player)) return false
 
         val effective = melds[player].flatMap { it.effectiveTiles }
-        if (!HandRules.isBloodWinningHand(effective + hands[player])) return false
+        if (!canWin(effective + hands[player])) return false
 
         val winTileDrawn = drawnTile ?: hands[player].lastOrNull() ?: return false
         if (!recordWin(
@@ -567,6 +579,10 @@ class MahjongGame(
         drawnTile = null
         lastDrawFromKong = false
         if (endIfNeeded()) return true
+        if (mode.continuesAfterWin) {
+            // 血流成河：赢家继续玩 —— 留在出牌阶段，把手里的 14 张打掉一张再继续
+            return true
+        }
         // 继续打：轮到下一位没胡的玩家
         current = nextActive(player)
         phase = Phase.DRAW
@@ -581,7 +597,7 @@ class MahjongGame(
     fun discard(tile: Tile): Boolean {
         if (!isSetupComplete) return false
         if (phase != Phase.DISCARD) return false
-        if (current in winners) return false
+        if (current in winners && !mode.continuesAfterWin) return false
         val hand = hands[current]
         val idx = hand.indexOfFirst { it == tile }
         if (idx < 0) return false
@@ -604,10 +620,12 @@ class MahjongGame(
         return true
     }
 
-    /** 还没对这张牌表过态、且没胡的玩家（不含出牌者）。 */
+    /** 还没对这张牌表过态、且没胡的玩家（不含出牌者；血流成河里胡了的继续参与）。 */
     private fun pendingClaimants(): List<Int> {
         val from = lastDiscarder ?: return emptyList()
-        return (0 until playerCount).filter { it != from && it !in winners && it !in passed }
+        return (0 until playerCount).filter {
+            it != from && (mode.continuesAfterWin || it !in winners) && it !in passed
+        }
     }
 
     /**
@@ -624,7 +642,7 @@ class MahjongGame(
         val from = lastDiscarder ?: return emptyList()
         if (player == from || player !in 0 until playerCount) return emptyList()
         if (phase != Phase.CLAIM) return emptyList()
-        if (player in winners || player in passed) return emptyList()
+        if ((player in winners && !mode.continuesAfterWin) || player in passed) return emptyList()
         if (!isVoidCleared(player)) return emptyList()
 
         val hand = hands[player]
@@ -633,14 +651,17 @@ class MahjongGame(
 
         if (robKongPending) {
             // 抢杠胡：只有胡，不能碰/杠
-            if (HandRules.isBloodWinningHand(effective + hand + tile)) claims += Claim.Hu
+            if (canWin(effective + hand + tile)) claims += Claim.Hu
             return claims
         }
 
-        if (HandRules.isBloodWinningHand(effective + hand + tile)) claims += Claim.Hu
+        if (canWin(effective + hand + tile)) claims += Claim.Hu
         if (HandRules.canMingGang(hand, tile)) claims += Claim.MingGang
         if (HandRules.canPeng(hand, tile)) claims += Claim.Peng
-        // 血战到底：不提供吃
+        // 吃：只能吃**上家**打出的牌（广东推倒胡）
+        if (mode.allowChi && from == (player + 1) % playerCount) {
+            for (pair in HandRules.chiOptions(hand, tile)) claims += Claim.Chi(pair)
+        }
         return claims
     }
 
@@ -701,6 +722,8 @@ class MahjongGame(
                 }
                 // 点炮：那张牌就留在出牌者的牌河里（河里最后一张正是胡的那张）
                 huTaken = true
+                // 血流成河：赢家已对这张牌表过态，防止对同一张反复胡
+                passed += player
 
                 if (endIfNeeded()) return true
                 // 一炮多响：还有人能胡同一张就继续等；否则推进
@@ -733,8 +756,14 @@ class MahjongGame(
             }
 
             is Claim.Chi -> {
-                // 血战到底不能吃：claimsFor 不会返回吃，这里保持穷举
-                return false
+                // 吃（广东推倒胡）：上家打出的牌 + 手里两张组成顺子
+                val (a, b) = claim.tiles
+                removeN(hand, a, 1)
+                removeN(hand, b, 1)
+                melds[player] += Meld.Chi(listOf(a, b, tile))
+                takeFromRiver(from, tile)
+                enterDiscardPhase(player)
+                return true
             }
         }
     }
@@ -750,7 +779,7 @@ class MahjongGame(
     fun addKong(tile: Tile): Boolean {
         if (!isSetupComplete || phase != Phase.DISCARD) return false
         val player = current
-        if (player in winners || !isVoidCleared(player)) return false
+        if ((player in winners && !mode.continuesAfterWin) || !isVoidCleared(player)) return false
         if (hands[player].none { it == tile }) return false
 
         val pengIdx = melds[player].indexOfFirst { it is Meld.Peng && it.tiles.first() == tile }
@@ -758,9 +787,9 @@ class MahjongGame(
 
         val canRob = (0 until playerCount).any { other ->
             other != player &&
-                other !in winners &&
+                (mode.continuesAfterWin || other !in winners) &&
                 isVoidCleared(other) &&
-                HandRules.isBloodWinningHand(
+                canWin(
                     melds[other].flatMap { it.effectiveTiles } + hands[other] + tile,
                 )
         }
@@ -824,7 +853,7 @@ class MahjongGame(
     fun concealedKong(tile: Tile): Boolean {
         if (!isSetupComplete || phase != Phase.DISCARD) return false
         val player = current
-        if (player in winners || !isVoidCleared(player)) return false
+        if ((player in winners && !mode.continuesAfterWin) || !isVoidCleared(player)) return false
         val hand = hands[player]
         if (hand.count { it == tile } < 4) return false
 
@@ -854,7 +883,8 @@ class MahjongGame(
         fromKongDraw: Boolean,
         discardAfterKong: Boolean,
     ): Boolean {
-        if (player in winners) return false
+        // 血战：一个玩家只能胡一次；血流成河：允许反复胡
+        if (player in winners && !mode.continuesAfterWin) return false
         val effective = melds[player].flatMap { it.effectiveTiles }
         val concealed = if (selfDraw) hands[player] else hands[player] + tile
         val ctx = WinContext(
@@ -879,7 +909,13 @@ class MahjongGame(
      * @return 是否已结束
      */
     private fun endIfNeeded(): Boolean {
-        if (wins.size >= playerCount - 1) {
+        // 广东推倒胡：首个胡牌立即结束（简化：接受一炮单响，不支持一炮多响）
+        if (mode.endsOnFirstWin && wins.isNotEmpty()) {
+            phase = Phase.OVER
+            return true
+        }
+        // 血战到底：剩一家没胡才结束；血流成河不在此结束，只有牌墙摸完才结束
+        if (!mode.continuesAfterWin && wins.size >= playerCount - 1) {
             phase = Phase.OVER
             return true
         }
@@ -912,7 +948,8 @@ class MahjongGame(
             val amount = w.fan.multiplier
             if (w.selfDraw) {
                 for (p in 0 until playerCount) {
-                    if (p == w.player || p in winners) continue
+                    // 血战：其余已胡的不参与付钱；血流成河：赢家继续玩、照付
+                    if (p == w.player || (p in winners && !mode.continuesAfterWin)) continue
                     payments += Payment(p, w.player, amount, PayReason.SELF_DRAW)
                 }
             } else {
@@ -935,15 +972,17 @@ class MahjongGame(
                 }
 
                 KongKind.AN -> for (p in 0 until playerCount) {
-                    if (p == k.player || p in winners) continue
+                    if (p == k.player || (p in winners && !mode.continuesAfterWin)) continue
                     payments += Payment(p, k.player, 1, PayReason.AN_GANG)
                 }
             }
         }
 
         // 本局还没结束时只结算已发生的胡与杠（查叫/查花猪是终局罚分）
-        if (isOver) {
-            val active = (0 until playerCount).filter { it !in winners }
+        // 查大叫/查花猪是四川规则（需定缺），广东推倒胡不计
+        if (isOver && mode.hasChajiao) {
+            // 血流成河里赢家继续玩，同样纳入查叫；查花猪对已胡的由 isPig 自行排除
+            val active = (0 until playerCount).filter { mode.continuesAfterWin || it !in winners }
 
             // 3) 查大叫：只在流局（牌墙摸完）时开
             if (wall.isEmpty()) {

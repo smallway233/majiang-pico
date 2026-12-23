@@ -10,6 +10,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.example.mahjongtable.p4f2c9a17.game.engine.Claim
+import com.example.mahjongtable.p4f2c9a17.game.engine.GameMode
 import com.example.mahjongtable.p4f2c9a17.game.engine.MahjongGame
 import com.example.mahjongtable.p4f2c9a17.game.engine.MahjongGame.Companion.SWAP_COUNT
 import com.example.mahjongtable.p4f2c9a17.game.model.Suit
@@ -30,8 +31,8 @@ import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import kotlinx.coroutines.delay
 
-/** 应用的两个顶层页面。 */
-private enum class Screen { HOME, GAME }
+/** 应用的三个顶层页面：首页 → 玩法选择 → 牌局。 */
+private enum class Screen { HOME, MODE_SELECT, GAME }
 
 /**
  * 对局状态容器。
@@ -61,34 +62,36 @@ object TableState {
         revision++
     }
 
-    /** 换一局：进入牌局页时调用，同时把牌墙恢复成未准备的平行姿态。 */
-    fun reset() {
-        game = MahjongGame(seed = System.currentTimeMillis())
+    /** 换一局**指定玩法**：玩法选择页选定后调用，同时把牌墙恢复成未准备的平行姿态。 */
+    fun reset(mode: GameMode = GameMode.BLOOD_WAR) {
+        game = MahjongGame(mode = mode, seed = System.currentTimeMillis())
         ready = false
         // 换局后手牌整体换掉，旧的勾选下标会错位/越界 → 必须清空
         swapIndices = emptyList()
         revision++
     }
 
-    /** 一局结束后自动开新局（保持在牌局页，需要重新点「准备」）。 */
+    /** 一局结束后自动开新局（**保持当前玩法**，只换牌序；需要重新点「准备」）。 */
     fun restart() {
-        game = MahjongGame(seed = System.currentTimeMillis())
+        game = MahjongGame(mode = game.mode, seed = System.currentTimeMillis())
         ready = false
         // 同 reset：新一局手牌不同，勾选下标一律作废
         swapIndices = emptyList()
         revision++
     }
 
-    fun claim(claim: Claim) {
+    /** 玩家选择「碰 / 杠 / 胡」。练习模式由玩家代任意座位出招，故带座位号（默认 0 号）。 */
+    fun claim(claim: Claim, seat: Int = 0) {
         val before = game.phase
-        val ok = game.claim(0, claim)
-        Log.i("MahjongHud", "onClaim ${claim::class.simpleName} ok=$ok phase=$before -> ${game.phase}")
+        val ok = game.claim(seat, claim)
+        Log.i("MahjongHud", "onClaim seat=$seat ${claim::class.simpleName} ok=$ok phase=$before -> ${game.phase}")
         if (ok) touch()
     }
 
-    fun pass() {
-        game.pass(0)
-        Log.i("MahjongHud", "onPass phase=${game.phase}")
+    /** 玩家选择「过」（座位号同 [claim]）。 */
+    fun pass(seat: Int = 0) {
+        game.pass(seat)
+        Log.i("MahjongHud", "onPass seat=$seat phase=${game.phase}")
         touch()
     }
 
@@ -199,7 +202,8 @@ object TableState {
 }
 
 /**
- * 首屏容器：先显示 [HomeScreen] 首页，点「AI 对战」才进入 [AiGameScreen]。
+ * 首屏容器：首页 [HomeScreen] → 点「AI 对战」进玩法选择页 [ModeSelectScreen] →
+ * 选定玩法后进入牌局 [AiGameScreen]。
  *
  * **单窗口**：HUD 不再是第二个浮窗，而是挂在 3D 实体上的两个面板
  * （悬浮信息面板 + 桌沿 dock 面板，见 `MahjongTableScene`）。
@@ -210,12 +214,16 @@ fun HomeVolume() {
 
     when (screen) {
         Screen.HOME -> HomeScreen(
-            onStartAi = {
-                TableState.reset()
+            onChooseMode = { screen = Screen.MODE_SELECT },
+        )
+        Screen.MODE_SELECT -> ModeSelectScreen(
+            onSelectMode = { mode ->
+                TableState.reset(mode)
                 screen = Screen.GAME
             },
+            onBack = { screen = Screen.HOME },
         )
-        Screen.GAME -> AiGameScreen()
+        Screen.GAME -> AiGameScreen(onExit = { screen = Screen.HOME })
     }
 }
 
@@ -226,7 +234,7 @@ fun HomeVolume() {
  * 也会截断空间射线，让 `detectSpatialTapGesture` 一次都不回调。
  */
 @Composable
-private fun AiGameScreen() {
+private fun AiGameScreen(onExit: () -> Unit = {}) {
     // 状态门：先让出**一帧**让 Compose 把本屏画完，再挂载场景触发 build()
     // （build() 在主线程跑 1~2s，这是 SDK 限制，无法在期间刷新 UI）
     var sceneMounted by remember { mutableStateOf(false) }
@@ -247,6 +255,7 @@ private fun AiGameScreen() {
                 // 换三张选中的**手牌下标** → 3D 里抬高 1/3 牌高 + 四边亮杆
                 // （按下标而非牌值：两张同名牌不会被一起高亮）
                 swapIndices = TableState.swapIndices,
+                onExit = onExit,
             )
         }
     }

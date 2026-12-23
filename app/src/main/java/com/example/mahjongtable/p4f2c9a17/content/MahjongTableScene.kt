@@ -21,6 +21,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import com.example.mahjongtable.p4f2c9a17.game.ai.BasicAi
+import com.example.mahjongtable.p4f2c9a17.game.engine.GameMode
 import com.example.mahjongtable.p4f2c9a17.game.engine.MahjongGame
 import com.example.mahjongtable.p4f2c9a17.game.engine.Meld
 import com.example.mahjongtable.p4f2c9a17.game.engine.Phase
@@ -59,7 +60,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.sin
-import kotlin.math.hypot
 
 private const val TAG = "MahjongScene"
 
@@ -87,6 +87,15 @@ private const val DEAL_TOTAL_MS = 2000L
 /** HUD 面板刷新节流：等待分支每 120ms 走一次，全量重建 content 太频繁。 */
 private const val PANEL_REFRESH_MS = 300L
 
+/**
+ * 抓起手牌后"算出牌"的高度：牌底相对正常手牌位抬高这么多（米）即视为打出。
+ * 松手时高于它 → 出牌；低于它 → 回位。
+ */
+private const val GRAB_LIFT_THRESHOLD = 0.06f
+
+/** 抓起高亮（四条亮杆）的子实体名前缀，便于增删。 */
+private const val GRAB_GLOW = "grabGlow"
+
 /** 每步（摸/打/鸣）之间的间隔，便于肉眼观察牌局推进。 */
 private const val STEP_MS = 500L
 
@@ -106,6 +115,8 @@ fun MahjongTableScene(
     onRoundOver: () -> Unit = {},
     /** 换三张阶段已勾选的**手牌下标**；选中的那张牌在 3D 里抬高并做边缘高亮。 */
     swapIndices: List<Int> = emptyList(),
+    /** 退出到首页（由 HUD 的「退出」按钮触发；是否允许由 HUD 按对局状态判定）。 */
+    onExit: () -> Unit = {},
     /** 场景构建完成 —— 用于让进游戏时的加载指示在 `build()` 跑完后消失。 */
     onBuilt: () -> Unit = {},
 ) {
@@ -126,7 +137,11 @@ fun MahjongTableScene(
                     context = context,
                     targetedToEntity = TargetEntity.any { entity ->
                         val name = entity.getName()
-                        name.startsWith("hand0-") || name.startsWith("face0-")
+                        val isHand = name.startsWith("hand") || name.startsWith("face")
+                        // 练习模式四家都由玩家操控（座位解析与越权拒绝在 onPlayerTileTapped 里做）；
+                        // 其他玩法只点得动 0 号座位
+                        isHand && (game.mode == GameMode.PRACTICE ||
+                            name.startsWith("hand0-") || name.startsWith("face0-"))
                     },
                 ) { value ->
                     val target = value.targetEntity ?: return@detectSpatialTapGesture
@@ -134,27 +149,19 @@ fun MahjongTableScene(
                     if (scene.onPlayerTileTapped(game, target)) onStateChanged()
                 }
             }
-            // 捏住手牌拖动 → 出牌：拖够 5cm 才算出牌，否则让牌自动回位
+            // 抓起手牌任意移动：举过阈值（牌边亮起）后松手 = 打出，没举过则自动回位
             // （手势必须各自独占一个 pointerInput，SDK 内部互斥）
             .pointerInput(Unit) {
-                var distance = 0f
                 var target: Entity? = null
                 detectSpatialDragGesture(
                     context = context,
                     targetedToEntity = TargetEntity.any { it.getName().startsWith("hand0-") },
-                    onDragStart = { _, _ ->
-                        distance = 0f
-                        target = null
-                    },
+                    onDragStart = { _, _ -> target = null },
                     // onDragStart 是双参数 (Offset3D, SpatialDragValue)；onDragEnd 只有 SpatialDragValue
                     onDragEnd = { dragValue ->
                         val t = dragValue.targetEntity ?: target
                         target = null
-                        if (t != null && distance >= 0.05f) {
-                            if (scene.onPlayerTileTapped(game, t)) onStateChanged()
-                        } else {
-                            scene.resetPlayerHandLayout()
-                        }
+                        if (t != null && scene.endHandDrag(game, t)) onStateChanged()
                     },
                 ) { dragValue ->
                     val t = dragValue.targetEntity ?: return@detectSpatialDragGesture
@@ -165,19 +172,15 @@ fun MahjongTableScene(
                     val dy = with(density) {
                         converter.dpToLength(dragValue.dragAmount.y.toDp(), LengthUnit.Meters)
                     }
-                    distance += hypot(dx, dy)
-                    // 0 号座位 yaw=0，局部坐标与世界一致；屏幕 Y 向下为正，故取反
-                    t.components[TransformComponent::class.java]?.let { tr ->
-                        val p = tr.position
-                        tr.setPosition(Vector3(p.x + dx, p.y - dy, p.z))
-                    }
+                    // 0 号座位 yaw=0，局部坐标与世界一致；屏幕 Y 向下为正，故取反 → 向上拖即抬高
+                    scene.dragHandTile(t, dx, -dy)
                 }
             },
         // 两个 HUD 面板（SpatialView 的 attachments 参数，Method 2）：
         // 面板是**世界空间里的小区域**、不带碰撞体，所以既合并回单窗口、又不截断手牌射线
         attachments = {
             AttachmentPanel("infoPanel") { InfoPanelContent() }
-            AttachmentPanel("dockPanel") { DockPanelContent() }
+            AttachmentPanel("dockPanel") { DockPanelContent(onExit) }
         },
         initial = { content, attachment ->
             // 只做阶段1：资源 + 层级 + **转牌** + 面板锚点（这一帧内转牌就能出现）
@@ -261,7 +264,10 @@ fun MahjongTableScene(
                     if (waitTicks % 10 == 0) onStateChanged()
                 } else {
                     waitTicks = 0
-                    scene.stepGame(game)
+                    // 练习模式没有 AI：只解析不依赖决策的机械动作（摸牌 / 无人可鸣时的过牌），
+                    // 出牌、鸣牌、杠、胡全部等玩家自己点
+                    if (game.mode == GameMode.PRACTICE) scene.stepPractice(game)
+                    else scene.stepGame(game)
                     scene.sync(game)
                     scene.refreshPanels()
                     delay(STEP_MS)
@@ -335,27 +341,34 @@ private object Layout {
     const val DRAWN_GAP = 0.5f * TILE_W - (STEP - TILE_W)
 
     /**
-     * 血战到底（108 张）：开局发走 53 张（庄 14 + 闲 13×3）后牌墙剩 **55 张**。
+     * 开局发走 53 张（庄 14 + 闲 13×3）后牌墙的**剩余张数**：
+     * 四川系（108 张）剩 **55**，广东推倒胡（136 张）剩 **83**。
      *
-     * 把这 55 张按 [WALL_SIZE] 切成四段，**从 `openingSeat` 起分给各家** ——
+     * 把剩余牌按 [wallSizeOf] 切成四段，**从 `openingSeat` 起分给各家** ——
      * 开牌就是从开门那家的墙开始取，所以第 0 段归开门家。
      *
      * 注意：引擎 `deal()` 会先把较小骰点对应的墩挪到牌墙末尾再发牌，
-     * 因此"牌墙的第几张"只对**剩余的 55 张**有意义；牌是扣着的，物理上是哪张无所谓。
+     * 因此"牌墙的第几张"只对**剩余牌**有意义；牌是扣着的，物理上是哪张无所谓。
      */
-    const val WALL_TOTAL = 55
+    fun wallTotal(mode: GameMode): Int = if (mode.wallSize >= 136) 83 else 55
 
     /**
-     * 四段长度（**13** + 14 + 14 + 14 = 55），下标 k 对应 `order[k] = (openingSeat + k) % 4`。
+     * 四段长度，下标 k 对应 `order[k] = (openingSeat + k) % 4`：
+     * - 四川系：**13** + 14 + 14 + 14 = 55
+     * - 广东：21 + 21 + 21 + **20** = 83
      *
-     * **奇数段（13）必须放第 0 段**（归开门家）：这样"发完牌后只剩一张"的那摞孤张，
+     * **奇数段必须放第 0 段**（归开门家）：这样"发完牌后只剩一张"的那摞孤张，
      * 恰好是整面牌墙里**第一张被摸走**的牌 —— 与"从孤张那摞开始摸"一致。
      * （原来是 `14,14,14,13`，孤张在段尾，反而最后才被摸走，与规则相反。）
      */
-    val WALL_SIZE = intArrayOf(13, 14, 14, 14)
+    fun wallSizeOf(mode: GameMode): IntArray =
+        if (mode.wallSize >= 136) intArrayOf(21, 21, 21, 20) else intArrayOf(13, 14, 14, 14)
 
-    /** 各段在剩余牌墙中的起点下标（前缀和：0 / 13 / 27 / 41）。 */
-    val WALL_PREFIX = intArrayOf(0, 13, 27, 41)
+    /** 各段在剩余牌墙中的起点下标（前缀和：四川 0/13/27/41，广东 0/21/42/63）。 */
+    fun wallPrefixOf(mode: GameMode): IntArray {
+        val sizes = wallSizeOf(mode)
+        return IntArray(sizes.size) { k -> sizes.take(k).sum() }
+    }
 
     /**
      * 段内第 [i] 张牌落在第几摞、第几层（0 = 下层、1 = 上层）。
@@ -371,9 +384,12 @@ private object Layout {
      * 摞数 = `ceil(size/2)`（13 → 7、14 → 7），两态一致，居中基准相同（见 `layoutWallSeats`）。
      */
     fun stackAndLayer(i: Int, size: Int): Pair<Int, Int> {
-        if (size % 2 == 0) return (i / 2) to (i % 2)
-        if (i == 0) return 0 to 0
-        return (1 + (i - 1) / 2) to ((i - 1) % 2)
+        // **一摞两张时，上层那张编号更小**：引擎从牌墙头部正摸（下标小的先消失），
+        // 先摸走上层、后摸走下层，才不会出现"下面的被摸走后上面的悬空"。
+        // 曾经上层是 `i % 2`（偶数在下、奇数在上），摸牌就变成先抽底下那张。
+        if (size % 2 == 0) return (i / 2) to (1 - i % 2)
+        if (i == 0) return 0 to 0 // 孤张只有一张，只能落在桌面上
+        return (1 + (i - 1) / 2) to (1 - (i - 1) % 2)
     }
 
     /**
@@ -606,6 +622,9 @@ private class MahjongSceneState {
 
     /** 玩家手牌实体 → 牌型（点选出牌时用实体 UUID 反查）。 */
     private val tileByEntity = mutableMapOf<Long, Tile>()
+
+    /** 当前被抓起且已举过"打出高度"的牌（挂着亮杆），松手或落回时清掉。 */
+    private var grabbedTile: Entity? = null
     /**
      * 实体 UUID → **手牌下标**（仅 0 号家）。
      *
@@ -1064,15 +1083,58 @@ private class MahjongSceneState {
     }
 
     /**
+     * 练习模式的一步：**绝不调 AI**，只自动解析不依赖玩家决策的机械动作。
+     *
+     * - [Phase.DRAW] → 自动摸牌（摸完进 DISCARD，等玩家点当前座位的手牌出牌）
+     * - [Phase.CLAIM] 且**没人能鸣** → 与 [stepGame] 相同地逐家「过」，推进回合
+     * - [Phase.CLAIM] 有人能鸣 → 返回 false，等玩家在 dock 上代各家表态（不设超时）
+     * - [Phase.DISCARD] → 返回 false，等玩家点手牌（出牌、自摸、杠都由玩家自己按）
+     *
+     * @return 是否发生了推进（true 走 500ms 节奏，false 走 120ms 等待节拍）
+     */
+    fun stepPractice(game: MahjongGame): Boolean {
+        if (game.isOver) return false
+        return when (game.phase) {
+            Phase.DRAW -> game.draw() != null
+
+            Phase.CLAIM -> {
+                val anyClaims = (0 until game.playerCount).any { game.claimsFor(it).isNotEmpty() }
+                if (anyClaims) {
+                    false // 等玩家点按钮
+                } else {
+                    val from = game.lastDiscarder ?: return false
+                    var p = game.nextOf(from)
+                    repeat(game.playerCount - 1) {
+                        game.pass(p)
+                        p = game.nextOf(p)
+                    }
+                    true
+                }
+            }
+
+            else -> false
+        }
+    }
+
+    /**
      * 是否正在等待玩家操作（点手牌出牌 / 选择吃碰杠胡或过）。
      *
      * 玩家出牌不设超时（回合制游戏由玩家掌控节奏）；
-     * 鸣牌等待 12 秒后自动"过"，防止玩家离开时牌局永久卡住。
+     * 鸣牌等待 30 秒后自动「过」，防止玩家离开时牌局永久卡住。
+     *
+     * **练习模式**：任何座位轮到出牌、或任何一家能鸣，都等玩家代打，**不设超时**
+     * （自由牌局、无计时压力）。
      */
     fun isWaitingForPlayer(game: MahjongGame): Boolean {
+        val practice = game.mode == GameMode.PRACTICE
+        val claimSeat = when {
+            game.phase != Phase.CLAIM -> null
+            practice -> (0 until game.playerCount).firstOrNull { game.claimsFor(it).isNotEmpty() }
+            else -> 0.takeIf { game.claimsFor(0).isNotEmpty() }
+        }
         val waiting = when {
-            game.phase == Phase.DISCARD && game.current == 0 -> true
-            game.phase == Phase.CLAIM && game.claimsFor(0).isNotEmpty() -> true
+            game.phase == Phase.DISCARD && (practice || game.current == 0) -> true
+            claimSeat != null -> true
             else -> false
         }
         if (!waiting) {
@@ -1080,12 +1142,12 @@ private class MahjongSceneState {
             return false
         }
         if (game.phase == Phase.CLAIM) {
-            val claims = game.claimsFor(0)
+            val claims = claimSeat?.let { game.claimsFor(it) } ?: return false
             if (!claimLogged) {
                 claimLogged = true
-                Log.i(TAG, "CLAIM phase, player(0) claims=${claims.map { it::class.simpleName }}")
+                Log.i(TAG, "CLAIM phase, seat($claimSeat) claims=${claims.map { it::class.simpleName }}")
             }
-            if (claims.isEmpty()) return false // 玩家没有可鸣的牌 → 交给 AI/过
+            if (practice) return true // 练习模式不自动过：随时可操作，无计时压力
             val now = SystemClock.elapsedRealtime()
             if (claimWaitStartMs == 0L) claimWaitStartMs = now
             if (now - claimWaitStartMs > 30_000L) {
@@ -1099,10 +1161,10 @@ private class MahjongSceneState {
         claimLogged = false
         claimWaitStartMs = 0L
         return when {
-            game.phase == Phase.DISCARD && game.current == 0 -> {
+            game.phase == Phase.DISCARD && (practice || game.current == 0) -> {
                 if (!discardLogged) {
                     discardLogged = true
-                    Log.i(TAG, "waiting for player discard, hand=${game.handOf(0).size}")
+                    Log.i(TAG, "waiting for discard, seat=${game.current} hand=${game.handOf(game.current).size}")
                 }
                 true
             }
@@ -1114,12 +1176,24 @@ private class MahjongSceneState {
     }
 
     /**
-     * 玩家点了自己的手牌 → 出牌。
+     * 玩家点了**某家**的手牌 → 出牌。
      *
-     * @return 是否成功出牌（非自己的回合、或点到别人的牌时返回 false）
+     * 练习模式四家都由玩家操控；其他玩法只认 0 号座位（AI 的手牌点不动）。
+     *
+     * @return 是否成功出牌（非该座位回合、或点到别人的牌时返回 false）
      */
     fun onPlayerTileTapped(game: MahjongGame, entity: Entity): Boolean {
-        // ---- 换三张阶段：点手牌 = 勾选 / 取消勾选要换出的牌 ----
+        val practice = game.mode == GameMode.PRACTICE
+        // 实体名 `hand<seat>-<index>:<牌名>` 解析座位；解析不出时按 0 号 UUID 表兜底
+        val seat = seatOf(entity.getName())
+            ?: if (entity.getUUID() in tileByEntity) 0 else null
+        if (seat == null) return false
+        if (!practice && seat != 0) {
+            Log.i(TAG, "tap ignored: 非练习模式不能点 ${seat} 号位手牌")
+            return false
+        }
+
+        // ---- 换三张阶段：点手牌 = 勾选 / 取消勾选要换出的牌（只有 0 号座位，其余三家代选）----
         if (!game.isSetupComplete && !game.isSwapCommitted) {
             val handIndex = handIndexOf(entity, game) ?: return false
             val ok = TableState.toggleSwap(handIndex)
@@ -1131,8 +1205,8 @@ private class MahjongSceneState {
             return ok
         }
 
-        if (game.phase != Phase.DISCARD || game.current != 0) {
-            Log.i(TAG, "tap ignored: not player's turn (phase=${game.phase} cur=${game.current})")
+        if (game.phase != Phase.DISCARD || game.current != seat) {
+            Log.i(TAG, "tap ignored: 不是 $seat 号位的回合 (phase=${game.phase} cur=${game.current})")
             return false
         }
         val tile = playerTileFor(entity, game)
@@ -1142,10 +1216,94 @@ private class MahjongSceneState {
         }
         val ok = game.discard(tile)
         if (ok) {
-            Log.i(TAG, "player discarded ${tile.displayName}")
+            Log.i(TAG, "seat($seat) discarded ${tile.displayName}")
             playSound(SoundKind.DISCARD)
         }
         return ok
+    }
+
+    /**
+     * 抓牌拖拽：牌体跟着手走（水平 + 垂直），举过 [GRAB_LIFT_THRESHOLD] 时挂亮杆提示"松手即打出"。
+     *
+     * @param dx 水平位移（米，右为正）
+     * @param dyUp 垂直位移（米，**上为正**）
+     * @return 当前是否已举过出牌高度
+     */
+    fun dragHandTile(entity: Entity, dx: Float, dyUp: Float): Boolean {
+        val tr = entity.components[TransformComponent::class.java] ?: return false
+        val p = tr.position
+        val next = Vector3(p.x + dx, p.y + dyUp, p.z)
+        tr.setPosition(next)
+        val lifted = next.y >= Layout.standTileY + GRAB_LIFT_THRESHOLD
+        setGrabGlow(entity, lifted)
+        return lifted
+    }
+
+    /**
+     * 松手：举过高度 → 出牌（走与点选同一条路径，含座位/回合校验）；没举过 → 回位。
+     *
+     * @return 是否真的把牌打了出去
+     */
+    fun endHandDrag(game: MahjongGame, entity: Entity): Boolean {
+        val y = entity.components[TransformComponent::class.java]?.position?.y ?: Layout.standTileY
+        val lifted = y >= Layout.standTileY + GRAB_LIFT_THRESHOLD
+        setGrabGlow(entity, false)
+        if (!lifted) {
+            resetPlayerHandLayout()
+            return false
+        }
+        val ok = onPlayerTileTapped(game, entity)
+        // 没打出去（不是自己回合、或还在换三张阶段）也要回位，否则牌会停在空中
+        if (!ok) resetPlayerHandLayout()
+        return ok
+    }
+
+    /**
+     * 抓起高亮：举过阈值时给牌体四条竖边挂亮杆（与换三张选中同一套亮边），落回时摘掉。
+     */
+    private fun setGrabGlow(body: Entity, on: Boolean) {
+        if (on) {
+            if (grabbedTile === body) return
+            clearGrabGlow()
+            grabbedTile = body
+            val hw = Layout.TILE_W / 2f
+            val hd = Layout.TILE_D / 2f
+            for (sx in floatArrayOf(-1f, 1f)) {
+                for (sz in floatArrayOf(-1f, 1f)) {
+                    body.addChild(
+                        ModelEntity(highlightEdgeMesh, highlightMaterial)
+                            .place(sx * hw, 0f, sz * hd)
+                            .also { it.setName(GRAB_GLOW) }
+                    )
+                }
+            }
+        } else if (grabbedTile === body) {
+            clearGrabGlow()
+        }
+    }
+
+    /** 摘掉抓手高亮。牌体可能已被 `sync` 重建销毁，因此只按名字删子实体、并清引用。 */
+    private fun clearGrabGlow() {
+        grabbedTile?.getChildren()?.toList()?.forEach { child ->
+            if (child?.getName() == GRAB_GLOW) child.destroy(recursively = true)
+        }
+        grabbedTile = null
+    }
+
+    /**
+     * 实体名 → 座位号：`hand<seat>-<index>:<牌名>` / `face<seat>-<index>:<牌名>`。
+     *
+     * 不是手牌实体（如 `handRoot0`、牌墙、牌河）返回 null。
+     */
+    private fun seatOf(name: String): Int? {
+        val rest = when {
+            name.startsWith("hand") -> name.removePrefix("hand")
+            name.startsWith("face") -> name.removePrefix("face")
+            else -> return null
+        }
+        val digits = rest.takeWhile { it.isDigit() }
+        if (digits.isEmpty() || digits.length >= rest.length || rest[digits.length] != '-') return null
+        return digits.toIntOrNull()
     }
 
     /**
@@ -1165,18 +1323,18 @@ private class MahjongSceneState {
     }
 
     /**
-     * 射线打到的实体 → 玩家的哪张手牌。
+     * 射线打到的实体 → **该座位**的哪张手牌。
      *
-     * 先按 UUID 查反查表；查不到再按实体名兜底解析序号。
-     * 兜底是必要的：射线最先打到的是凸出牌体 0.5mm 的**牌面片**（子实体，名字以 `face0-` 开头），
+     * 0 号座位先按 UUID 查反查表（只登记了 0 号）；其余座位（练习模式）按实体名解析。
+     * 名字兜底是必要的：射线最先打到的是凸出牌体 0.5mm 的**牌面片**（子实体，名字以 `face<seat>-` 开头），
      * 以及手牌重建后残留的旧 UUID —— 只认牌体 UUID 时，点牌面就会"点了没反应"。
      */
     private fun playerTileFor(entity: Entity, game: MahjongGame): Tile? {
-        tileByEntity[entity.getUUID()]?.let { return it }
         val name = entity.getName()
-        if (!name.startsWith("hand0-") && !name.startsWith("face0-")) return null
+        val seat = seatOf(name) ?: return null
+        if (seat == 0) tileByEntity[entity.getUUID()]?.let { return it }
         val index = name.substringAfter('-').substringBefore(':').toIntOrNull() ?: return null
-        return game.handOf(0).getOrNull(index)
+        return game.handOf(seat).getOrNull(index)
     }
 
     /**
@@ -1207,15 +1365,16 @@ private class MahjongSceneState {
      * 牌墙可见性：**两态**。
      *
      * - **未准备** → 整副 **108 张全显示**（每家 27 个实体、两层 14 摞），看起来就是"还没发牌"
-     * - **准备后** → 只显示剩余的 **55 张**（血战开局已发走 53 张）
+     * - **准备后** → 只显示**剩余牌**（开局已发走 53 张）：四川系 **55 张**、广东 **83 张**
+     *   （广东 136 张、实体仍按 108 建，段长上限会多隐藏一批实体）
      *
      * 准备后的判定（这段刚修过"摸牌牌堆不减"的 bug，**别改判定方式**）：
      * - 第 k 段归 `order[k] = (openingSeat + k) % 4`（开牌从开门家的墙开始取）
-     * - 剩余是一段连续区间 `[head, 55 - tail)`：`removed = 55 - wall.size`、
+     * - 剩余是一段连续区间 `[head, wallTotal - tail)`：`removed = wallTotal - wall.size`、
      *   `tail = kongEvents.size`（杠后从尾部倒摸）、`head = removed - tail`（普通从头部正摸）
      * - 段内第 i 张的全局号是 `lo + i`，**逐张判它是否落在区间内** —— 不能用
      *   "最后一张序号+1"当数量（那样段头被取走后仍全显示，摸牌牌堆不减）
-     * - 再叠一层段长上限 `i < size`：准备后 14..26 号实体恒隐藏
+     * - 再叠一层段长上限 `i < size`：超出本段的实体恒隐藏
      *
      * 可见性要同时切子实体"牌背片"的 `ModelComponent.isVisible`，否则贴图会留在原地。
      */
@@ -1232,8 +1391,9 @@ private class MahjongSceneState {
         }
 
         val total = game.wall.size
-        val removed = Layout.WALL_TOTAL - total
-        if (removed < 0) return // 尚未按血战牌墙初始化（理论不会发生）
+        val wallTotal = Layout.wallTotal(game.mode)
+        val removed = wallTotal - total
+        if (removed < 0) return // 尚未按本玩法的牌墙初始化（理论不会发生）
 
         // 尾部取走的张数：每杠一次补一张；墙已空时补不出，所以封顶在 removed 内
         val tail = game.kongEvents.size.coerceIn(0, removed)
@@ -1241,16 +1401,18 @@ private class MahjongSceneState {
 
         // 第 k 段归 order[k]，order 从开门家起（开牌就从开门家的墙开始取）
         val order = (0 until 4).map { (game.openingSeat + it) % 4 }
+        val prefix = Layout.wallPrefixOf(game.mode)
+        val sizes = Layout.wallSizeOf(game.mode)
         for (k in order.indices) {
             val seat = order[k]
-            val lo = Layout.WALL_PREFIX[k]
-            val size = Layout.WALL_SIZE[k]
+            val lo = prefix[k]
+            val size = sizes[k]
             val row = wallTileEntities[seat] ?: continue
             for (i in row.indices) {
                 val entity = row[i] ?: continue
                 val global = lo + i
                 // ① 段长上限：准备后只用前 size 个实体 ② 落在剩余区间内才显示
-                val shouldShow = i < size && global >= head && global < Layout.WALL_TOTAL - tail
+                val shouldShow = i < size && global >= head && global < wallTotal - tail
                 setWallEntityVisible(entity, visible = shouldShow)
             }
         }
@@ -1612,8 +1774,10 @@ private class MahjongSceneState {
         // 换三张选中按**手牌下标**判定 —— 同名牌的另一张不会跟着亮
         val selected = seat == 0 && index in swapSelected
         val y = Layout.standTileY + if (selected) Layout.TILE_H / 3f else 0f
+        // 练习模式：其余三家的手牌牌面转朝 0 号玩家（世界 +Z），四家手牌都看得清、点得到
+        val faceYaw = if (lastGame?.mode == GameMode.PRACTICE && seat != 0) -Layout.seatYaw(seat) else 0f
         val body = ModelEntity(standTileMesh, handBodyMaterial)
-            .place(x, y, 0f)
+            .place(x, y, 0f, yawDeg = faceYaw)
             .also { it.setName("hand$seat-$index:${tile.displayName}") }
         val face = faceMaterialFor(tile)?.let { material ->
             ModelEntity(facePlateMesh, material)
@@ -1630,7 +1794,10 @@ private class MahjongSceneState {
 
         if (selected) addHighlightEdges(body)
 
-        if (seat == 0) {
+        // 常规玩法只给 0 号座位挂交互（AI 的手牌点不动）；练习模式四家都由玩家操控 → 全部可点。
+        // UUID 反查表仍只登记 0 号：换三张勾选、牌面反查都按座位名解析兜底，避免重建后残留旧条目。
+        val tappable = seat == 0 || lastGame?.mode == GameMode.PRACTICE
+        if (tappable) {
             // 交互的两个前提缺一不可：碰撞体（几何边界）+ 可交互组件（交互开关）。
             // 碰撞盒比牌体厚 2mm，好让凸出牌面 0.5mm 的牌面片也在可点范围内。
             body.components.set(
@@ -1640,6 +1807,8 @@ private class MahjongSceneState {
                 )
             )
             body.components.set(InteractableComponent())
+        }
+        if (seat == 0) {
             // 牌面片凸出牌体 0.5mm，射线最先打到的其实是**牌面**而不是牌体；
             // 两个实体都要登记，否则点牌面会查不到牌型，表现为"点了没反应"。
             tileByEntity[body.getUUID()] = tile
@@ -1867,7 +2036,8 @@ private class MahjongSceneState {
      * 按当前状态重摆四面牌墙的**水平位置**，让可见部分始终居中。
      *
      * - **未准备**：每家 27 张 → `shownStacks = 14` 摞（整副居中）
-     * - **准备后**：按段长 `WALL_SIZE[k]` = 13、14、14、14 → `ceil(size/2)` 摞（13→7、14→7）
+     * - **准备后**：按段长 `wallSizeOf(mode)[k]`（四川 13/14/14/14、广东 21/21/21/20）
+     *   → `ceil(size/2)` 摞（13→7、21→11）
      *
      * 可见摞数变了就必须重算 x，否则从 27 张（14 摞）切到 14 张（7 摞）后牌墙会偏在一边。
      * **只写 position**（`setPosition`），不碰欧拉角 —— 牌墙 20° 夹角由 `applyWallTilt`
@@ -1876,14 +2046,18 @@ private class MahjongSceneState {
     private fun layoutWallSeats(game: MahjongGame?) {
         if (!resourcesCreated) return
         val openingSeat = game?.openingSeat ?: 0
-        val key = "${if (isReady) 1 else 0}:$openingSeat"
+        val mode = game?.mode ?: GameMode.BLOOD_WAR
+        // mode 也进 key：广东（段长 21/21/21/20）与四川（13/14/14/14）的居中基准不同，
+        // 换玩法开新局时必须重摆
+        val key = "${if (isReady) 1 else 0}:$openingSeat:${mode.name}"
         if (key == lastWallLayoutKey) return
         lastWallLayoutKey = key
 
         val order = (0 until 4).map { (openingSeat + it) % 4 }
+        val sizes = Layout.wallSizeOf(mode)
         for (k in order.indices) {
             val seat = order[k]
-            val size = if (isReady) Layout.WALL_SIZE[k] else Layout.WALL_ENTITIES_BY_SEAT[seat]
+            val size = if (isReady) sizes[k] else Layout.WALL_ENTITIES_BY_SEAT[seat]
             val shownStacks = (size + 1) / 2 // ceil(size/2)
             val row = wallTileEntities[seat] ?: continue
             for (i in row.indices) {

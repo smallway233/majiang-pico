@@ -21,7 +21,7 @@ import com.pico.spatial.ui.design.Text
 /**
  * 首页：进入应用后先看到这里，而不是直接开牌局。
  *
- * - **AI 对战**：点击进入牌局（`onStartAi`）
+ * - **AI 对战**：点击进入玩法选择页（`onChooseMode`）
  * - **多人对战**：暂未实现，`enabled = false` 置灰，不响应点击
  *
  * 版式：内容放在一张**圆角卡片**里（6.3 语义色体系的 `fillPrimary` 作表面色），
@@ -31,7 +31,7 @@ import com.pico.spatial.ui.design.Text
  * 项目硬规则：2D UI 只用 SpatialUI；颜色/字号一律走主题角色（不写死 color / fontSize）。
  */
 @Composable
-fun HomeScreen(onStartAi: () -> Unit) {
+fun HomeScreen(onChooseMode: () -> Unit) {
     Box(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.Center,
@@ -50,7 +50,7 @@ fun HomeScreen(onStartAi: () -> Unit) {
             Spacer(Modifier.height(48.dp))
 
             Button(
-                onClick = onStartAi,
+                onClick = onChooseMode,
                 modifier = Modifier.width(380.dp),
             ) {
                 Text("AI 对战", style = PicoTheme.typography.titleLarge)

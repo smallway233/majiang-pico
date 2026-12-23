@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.TextStyle
 import kotlinx.coroutines.delay
 import com.example.mahjongtable.p4f2c9a17.game.engine.Claim
+import com.example.mahjongtable.p4f2c9a17.game.engine.GameMode
 import com.example.mahjongtable.p4f2c9a17.game.engine.MahjongGame
 import com.example.mahjongtable.p4f2c9a17.game.engine.MahjongGame.Companion.SWAP_COUNT
 import com.example.mahjongtable.p4f2c9a17.game.engine.PayReason
@@ -69,11 +70,22 @@ fun InfoPanelContent() {
     val game = TableState.game
     val ready = TableState.ready
     val swapPick = TableState.swapPick
-    val claims = if (ready && game.phase == Phase.CLAIM) game.claimsFor(0) else emptyList<Claim>()
-    val myTurn = ready && game.isSetupComplete && game.isTurnOf(0)
+    // 练习模式由玩家代任意座位操作：鸣牌看**哪家能鸣**，回合看 game.current；
+    // 其余玩法固定 0 号（玩家自己）
+    val practice = game.mode == GameMode.PRACTICE
+    val claimSeat = if (ready && game.phase == Phase.CLAIM) {
+        if (practice) {
+            (0 until game.playerCount).firstOrNull { game.claimsFor(it).isNotEmpty() }
+        } else {
+            0.takeIf { game.claimsFor(0).isNotEmpty() }
+        }
+    } else null
+    val claims = claimSeat?.let { game.claimsFor(it) } ?: emptyList<Claim>()
+    val activeSeat = if (practice) game.current else 0
+    val myTurn = ready && game.isSetupComplete && game.isTurnOf(activeSeat)
     val canDiscard = myTurn && game.phase == Phase.DISCARD
-    val waits = if (ready && game.isSetupComplete) game.waitsFor(0) else emptyList()
-    val status = statusText(game, ready, claims.isNotEmpty())
+    val waits = if (ready && game.isSetupComplete) game.waitsFor(activeSeat) else emptyList()
+    val status = statusText(game, ready, claimSeat)
 
     Column(
         modifier = Modifier
@@ -97,7 +109,7 @@ fun InfoPanelContent() {
             if (ready) {
                 Text(tableInfoText(game), style = PicoTheme.typography.titleMedium)
             } else {
-                Text("血战到底 · 换三张 · 定缺", style = PicoTheme.typography.titleMedium)
+                Text(game.mode.subtitle, style = PicoTheme.typography.titleMedium)
             }
         }
 
@@ -105,7 +117,7 @@ fun InfoPanelContent() {
         if (game.isOver && ready) {
             SettlementBlock(game = game)
         } else {
-            val middle = middleText(game, ready, swapPick, waits, canDiscard)
+            val middle = middleText(game, ready, swapPick, waits, canDiscard, activeSeat)
             if (middle != null) {
                 Pill(middle, PicoTheme.typography.titleLarge)
             }
@@ -120,7 +132,7 @@ fun InfoPanelContent() {
  * 按钮 onClick 由 [TableState] 提供；面板本身无碰撞体，不会挡住手牌射线。
  */
 @Composable
-fun DockPanelContent() {
+fun DockPanelContent(onExit: () -> Unit = {}) {
     // 同 InfoPanelContent：读 revision + 300ms 自刷新，保证按钮可用性跟着状态走
     val revision = TableState.revision
     var refreshTick by remember { mutableStateOf(0) }
@@ -135,8 +147,18 @@ fun DockPanelContent() {
     val game = TableState.game
     val ready = TableState.ready
     val swapPick = TableState.swapPick
-    val claims = if (ready && game.phase == Phase.CLAIM) game.claimsFor(0) else emptyList<Claim>()
-    val myTurn = ready && game.isSetupComplete && game.isTurnOf(0)
+    // 座位泛化同 InfoPanelContent：练习模式代任意座位操作，其余玩法固定 0 号
+    val practice = game.mode == GameMode.PRACTICE
+    val claimSeat = if (ready && game.phase == Phase.CLAIM) {
+        if (practice) {
+            (0 until game.playerCount).firstOrNull { game.claimsFor(it).isNotEmpty() }
+        } else {
+            0.takeIf { game.claimsFor(0).isNotEmpty() }
+        }
+    } else null
+    val claims = claimSeat?.let { game.claimsFor(it) } ?: emptyList<Claim>()
+    val activeSeat = if (practice) game.current else 0
+    val myTurn = ready && game.isSetupComplete && game.isTurnOf(activeSeat)
     val canDiscard = myTurn && game.phase == Phase.DISCARD
 
     Column(
@@ -152,6 +174,9 @@ fun DockPanelContent() {
                 Spacer(Modifier.weight(1f))
                 Button(onClick = { TableState.start() }) {
                     Text("准备", style = PicoTheme.typography.titleLarge)
+                }
+                Button(onClick = onExit) {
+                    Text("退出到首页", style = PicoTheme.typography.titleLarge)
                 }
             }
             return@Column
@@ -192,19 +217,19 @@ fun DockPanelContent() {
         if (game.isSetupComplete && claims.isNotEmpty()) {
             DockRow {
                 claims.forEach { claim ->
-                    Button(onClick = { TableState.claim(claim) }) {
+                    Button(onClick = { TableState.claim(claim, claimSeat ?: 0) }) {
                         Text(claimLabel(claim), style = PicoTheme.typography.titleLarge)
                     }
                 }
-                Button(onClick = { TableState.pass() }) {
+                Button(onClick = { TableState.pass(claimSeat ?: 0) }) {
                     Text("过", style = PicoTheme.typography.titleLarge)
                 }
             }
         } else if (canDiscard) {
-            // ---- 自己回合：补杠 / 暗杠 / 自摸 ----
-            val buKongs = game.availableKongs(0)
-            val anKongs = game.availableAnKongs(0)
-            val selfDraw = canSelfDraw(game)
+            // ---- 当前回合座位：补杠 / 暗杠 / 自摸 ----
+            val buKongs = game.availableKongs(activeSeat)
+            val anKongs = game.availableAnKongs(activeSeat)
+            val selfDraw = canSelfDraw(game, activeSeat)
             if (buKongs.isNotEmpty() || anKongs.isNotEmpty() || selfDraw) {
                 DockRow {
                     buKongs.forEach { tile ->
@@ -223,6 +248,28 @@ fun DockPanelContent() {
                         }
                     }
                 }
+            }
+        }
+
+        // ---- 练习模式：随时重开（自由牌局，不做局间自动重开）----
+        if (practice) {
+            DockRow {
+                Text("练习模式 · 点任意一家手牌代打", style = PicoTheme.typography.titleLarge)
+                Spacer(Modifier.weight(1f))
+                Button(onClick = { TableState.restart() }) {
+                    Text("重开一局", style = PicoTheme.typography.titleLarge)
+                }
+            }
+        }
+
+        // ---- 退出到首页：开局后不可中途退出，**练习模式与人机练习除外**；一局结束可退出 ----
+        val canExit = game.isOver || practice
+        DockRow {
+            Button(onClick = onExit, enabled = canExit) {
+                Text(
+                    text = if (canExit) "退出到首页" else "对局中不可退出",
+                    style = PicoTheme.typography.titleLarge,
+                )
             }
         }
     }
@@ -299,36 +346,46 @@ private fun tableInfoText(game: MahjongGame): String =
     (if (game.dealer == 0) "你坐庄" else "${game.dealer + 1} 号坐庄") +
         " · 墙 ${game.wall.size}"
 
-private fun statusText(game: MahjongGame, ready: Boolean, hasClaim: Boolean): String = when {
+private fun statusText(game: MahjongGame, ready: Boolean, claimSeat: Int?): String = when {
     !ready -> "点「准备」开始对局"
     !game.isSwapCommitted ->
         "换三张 · ${game.swapDirection.label} → 传给 ${game.swapTargetOf(0) + 1} 号家"
     !game.isVoidChosen -> "定缺：选一门花色（万 / 筒 / 条）"
     game.isOver -> "本局结束"
-    hasClaim -> "轮到你：可碰 / 杠 / 胡"
+    claimSeat != null && claimSeat != 0 -> "轮到 ${claimSeat + 1} 号位：可鸣牌"
+    claimSeat != null -> "轮到你：可碰 / 杠 / 胡"
+    // 练习模式下非 0 号位的回合由玩家代打，不能显示"AI 思考中"
+    game.mode == GameMode.PRACTICE && game.phase == Phase.DISCARD && game.current != 0 ->
+        "点 ${game.current + 1} 号位的手牌出牌"
+    game.mode == GameMode.PRACTICE && game.phase == Phase.DRAW ->
+        "摸牌中…（${game.current + 1} 号位）"
     // 你刚出完牌、在等别人鸣牌：此时 current 仍是 0，容易被误读成"1 号位在思考"
     game.phase == Phase.CLAIM && game.current == 0 -> "等待其他家响应你的出牌…"
     game.isTurnOf(0) && game.phase == Phase.DISCARD -> "轮到你出牌"
     game.isTurnOf(0) && game.phase == Phase.DRAW -> "轮到你摸牌…"
+    // 血流成河胡后继续玩；血战/广东胡后只能观战
+    0 in game.winners && game.mode.continuesAfterWin -> "你已胡牌 · 继续玩"
     0 in game.winners -> "你已胡牌 · 观战中"
     else -> "AI 思考中…（${game.current + 1} 号位）"
 }
 
-/** 提示文字（null = 不显示）。 */
+/** 提示文字（null = 不显示）。[seat] = 当前操作座位（练习模式可能非 0）。 */
 private fun middleText(
     game: MahjongGame,
     ready: Boolean,
     swapPick: List<Tile>,
     waits: List<Tile>,
     canDiscard: Boolean,
+    seat: Int,
 ): String? = when {
     !ready -> null
     !game.isSwapCommitted -> "方向已定，按提示点手牌换牌；四家都交齐后自动交收"
     !game.isVoidChosen -> "各家缺门：" + voidInfo(game)
     waits.isNotEmpty() -> "听：" + waits.joinToString("、") { it.displayName }
-    canDiscard && !game.isVoidCleared(0) -> "先打缺门：${voidLabel(game.voidSuitOf(0))}"
+    canDiscard && !game.isVoidCleared(seat) -> "先打缺门：${voidLabel(game.voidSuitOf(seat))}"
+    canDiscard && seat != 0 -> "点 ${seat + 1} 号位的手牌出牌"
     canDiscard -> "未听 —— 点击自己的手牌出牌"
-    else -> "缺 ${voidLabel(game.voidSuitOf(0))} · 骰 ${game.dice.joinToString(" + ")} = ${game.diceTotal}"
+    else -> "缺 ${voidLabel(game.voidSuitOf(seat))} · 骰 ${game.dice.joinToString(" + ")} = ${game.diceTotal}"
 }
 
 /** 各家缺门一览（血战里缺门是明牌信息，方便玩家判断能不能碰杠胡）。 */
@@ -343,14 +400,16 @@ private fun voidLabel(suit: Suit?): String = when (suit) {
     Suit.HONOR -> "字"
 }
 
-/** 玩家当前能否自摸（含血战前提：缺门已打完）。 */
-private fun canSelfDraw(game: MahjongGame): Boolean {
-    if (!game.isTurnOf(0) || game.phase != Phase.DISCARD) return false
-    if (game.voidSuitOf(0) != null && !game.isVoidCleared(0)) return false
-    val effective = game.melds[0].flatMap { it.effectiveTiles }
-    val tiles = effective + game.handOf(0)
+/** [seat] 座位当前能否自摸（含定缺前提：缺门已打完）。 */
+private fun canSelfDraw(game: MahjongGame, seat: Int): Boolean {
+    if (!game.isTurnOf(seat) || game.phase != Phase.DISCARD) return false
+    if (game.voidSuitOf(seat) != null && !game.isVoidCleared(seat)) return false
+    val effective = game.melds[seat].flatMap { it.effectiveTiles }
+    val tiles = effective + game.handOf(seat)
     if (tiles.size != HandRules.WINNING_SIZE) return false
-    return HandRules.isWinningHand(tiles)
+    // 血战/血流用无字牌的简化胡型，广东（136 张）含字牌、走标准胡型
+    return if (game.mode.hasVoid) HandRules.isBloodWinningHand(tiles)
+    else HandRules.isWinningHand(tiles)
 }
 
 private fun resultText(game: MahjongGame): String = when {

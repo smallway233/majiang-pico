@@ -104,7 +104,8 @@ object BasicAi {
     private fun dangerMap(game: MahjongGame, player: Int): Map<Int, Int> {
         val map = mutableMapOf<Int, Int>()
         for (other in 0 until game.playerCount) {
-            if (other == player || other in game.winners) continue
+            // 血战里胡了的退出摸打、不会再点你；血流成河里胡了的继续玩，危险照旧
+            if (other == player || (other in game.winners && !game.mode.continuesAfterWin)) continue
             for (wait in game.waitsFor(other)) {
                 map[wait.index] = (map[wait.index] ?: 0) + 1
             }
@@ -136,7 +137,7 @@ object BasicAi {
         val effectiveMelds = game.melds[player].flatMap { it.effectiveTiles }
         val discarded = game.lastDiscard ?: return null
         val voidSuit = game.voidSuitOf(player)
-        val nowTenpai = HandRules.isTenpai(effectiveMelds + hand, voidSuit)
+        val nowTenpai = modeTenpai(game, effectiveMelds + hand)
 
         var best: Claim? = null
         var bestScore = Int.MIN_VALUE
@@ -179,15 +180,15 @@ object BasicAi {
     ): Int {
         val remaining = applyClaimToHand(hand, claim, discarded) ?: return Int.MIN_VALUE / 4
 
-        // 碰/杠都会新增一组**有效副露 3 张**（杠算一组面子，判定只取 3 张）。
+        // 碰/杠/吃都会新增一组**有效副露 3 张**（杠算一组面子，判定只取 3 张）。
         // 少了这 3 张，"鸣完之后还差几张才听牌"的尺寸判定永远差一截。
         val newMeldTiles: List<Tile> = when (claim) {
-            is Claim.Peng, is Claim.MingGang -> List(3) { discarded }
+            is Claim.Peng, is Claim.MingGang, is Claim.Chi -> List(3) { discarded }
             else -> emptyList()
         }
         val eff = effectiveMelds + newMeldTiles
 
-        // 候选终局暗手：杠不需要再打牌；碰要逐张试打
+        // 候选终局暗手：杠不需要再打牌；碰/吃要逐张试打
         val candidates: List<List<Tile>> = when (claim) {
             is Claim.MingGang -> listOf(remaining)
             else -> remaining.map { remaining - it }
@@ -197,8 +198,9 @@ object BasicAi {
         var bestWaits = 0
         for (after in candidates) {
             if (after.size + eff.size != HandRules.WINNING_SIZE - 1) continue
-            if (!HandRules.isTenpai(eff + after, voidSuit)) continue
-            val waits = HandRules.winningWaits(eff + after).size
+            if (!modeTenpai(game, eff + after)) continue
+            val waits =
+                HandRules.winningWaits(eff + after, game.mode.typeCount, bloodRules = game.mode.hasVoid).size
             if (waits > bestWaits) {
                 bestWaits = waits
                 bestAfter = after
@@ -217,6 +219,7 @@ object BasicAi {
         val meldTiles = game.melds[player].flatMap { it.tiles } + when (claim) {
             is Claim.Peng -> List(3) { discarded }
             is Claim.MingGang -> List(4) { discarded }
+            is Claim.Chi -> List(3) { discarded }
             else -> emptyList()
         }
         if ((meldTiles + shape).map { it.suit }.toSet().size == 1) score += PATTERN_BONUS
@@ -229,11 +232,15 @@ object BasicAi {
         // 直杠：刮风下雨有即时收益（引杠者付钱）
         if (claim is Claim.MingGang) score += KONG_MONEY_BONUS
 
-        // 碰完没听：手牌变少、防御变弱
-        if (claim is Claim.Peng && !tenpaiAfter) score -= PENG_DEFENSE_COST
+        // 碰/吃完没听：手牌变少、防御变弱
+        if ((claim is Claim.Peng || claim is Claim.Chi) && !tenpaiAfter) score -= PENG_DEFENSE_COST
 
         return score
     }
+
+    /** 按玩法的牌型集/定缺前提判定听牌（广东推倒胡含字牌 34 型、无两门前提）。 */
+    private fun modeTenpai(game: MahjongGame, tiles: List<Tile>): Boolean =
+        HandRules.isTenpai(tiles, game.mode.typeCount, bloodRules = game.mode.hasVoid)
 
     /** 碰碰胡方向的进度：副露组数 + 暗手里对子/刻子的组数，≥3 才算"朝碰碰胡走"。 */
     private fun tripletProgress(shape: List<Tile>, meldCount: Int): Int {
@@ -305,10 +312,12 @@ object BasicAi {
         return game.availableAnKongs(player).firstOrNull()
     }
 
-    /** 补杠被抢的风险：还有没胡的对手**已经听牌**。 */
+    /** 补杠被抢的风险：还有没胡的对手**已经听牌**（血流成河里胡了的也算）。 */
     private fun hasRobRisk(game: MahjongGame, player: Int): Boolean =
         (0 until game.playerCount).any { other ->
-            other != player && other !in game.winners && game.isTenpai(other)
+            other != player &&
+                (other !in game.winners || game.mode.continuesAfterWin) &&
+                game.isTenpai(other)
         }
 
     // ---------------------------------------------------------------- 评估工具

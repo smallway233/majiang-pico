@@ -620,4 +620,151 @@ class MahjongGameTest {
         )
         assertTrue("$tag 不该出现字牌", counts.drop(HandRules.PLAYABLE_TYPE_COUNT).all { it == 0 })
     }
+
+    // ---------- 广东推倒胡 ----------
+
+    @Test
+    fun `广东推倒胡 - 136张牌墙、无换三张定缺、开局即可出牌`() {
+        val g = MahjongGame(mode = GameMode.GUANGDONG, seed = 1L, diceValues = listOf(1, 4))
+        // 没有换三张与定缺：构造完直接进入庄家出牌阶段
+        assertTrue(g.isSetupComplete)
+        assertEquals(Phase.DISCARD, g.phase)
+        assertEquals(0, g.current)
+        assertEquals(14, g.handOf(0).size)
+        assertEquals(83, g.remaining)
+        val all = g.wall + g.hands.flatten()
+        assertEquals(136, all.size)
+        assertTrue("136 张牌墙含字牌", all.any { it.isHonor })
+        // 换三张 / 定缺已被玩法关掉
+        assertFalse(g.selectSwap(0, g.handOf(0).take(3)))
+        assertFalse(g.chooseVoid(0, Suit.WAN))
+    }
+
+    @Test
+    fun `广东推倒胡 - 只有上家可吃`() {
+        val g = MahjongGame(mode = GameMode.GUANGDONG, seed = 3L, diceValues = listOf(1, 4))
+        setHand(g, 0, "111p234p567p89p1m1z1z") // 14 张，打 1 万
+        setHand(g, 1, "123m456m789m123m1z")    // 13 张（手里有 1 万，但 0 号不是它的上家）
+        setHand(g, 2, "123m456m789m234m5z")    // 13 张（同上，上家是 3 号）
+        setHand(g, 3, "23m456m789m123p11p")    // 13 张，有 23m 且 0 号正是上家
+        assertTrue(g.discard(Tile(Suit.WAN, 1)))
+
+        // 吃只看上家：3 号能吃，1/2 号不能
+        val chi = g.claimsFor(3).filterIsInstance<Claim.Chi>().single()
+        assertFalse(g.claimsFor(1).any { it is Claim.Chi })
+        assertFalse(g.claimsFor(2).any { it is Claim.Chi })
+
+        assertTrue(g.claim(3, chi))
+        assertEquals(1, g.melds[3].size)
+        assertTrue(g.melds[3].single() is Meld.Chi)
+        assertEquals(3, g.current)
+        assertEquals(Phase.DISCARD, g.phase)
+        assertEquals(11, g.handOf(3).size) // 13 - 2 张吃牌
+    }
+
+    @Test
+    fun `广东推倒胡 - 首家胡牌立即结束`() {
+        val g = MahjongGame(mode = GameMode.GUANGDONG, seed = 4L, diceValues = listOf(1, 4))
+        setHand(g, 0, "111p234p567p89p1z1z1z") // 14 张，打 1 东
+        setHand(g, 1, "123m456m789m123m1z")    // 13 张，等 1 东
+        assertTrue(g.discard(Tile(Suit.HONOR, 1)))
+        assertTrue(g.claim(1, Claim.Hu))
+        assertEquals(listOf(1), g.winners)
+        assertTrue("广东推倒胡首胡即止", g.isOver)
+        assertEquals(Phase.OVER, g.phase)
+        // 点炮结算：0 号付给 1 号
+        val s = g.buildSettlement()
+        assertTrue(s.payments.any { it.from == 0 && it.to == 1 && it.reason == PayReason.DEAL_IN })
+    }
+
+    // ---------- 血流成河 ----------
+
+    @Test
+    fun `血流成河 - 胡后继续玩、可重复胡、牌墙摸完才结束`() {
+        val g = MahjongGame(mode = GameMode.BLOOD_FLOW, seed = 2L, diceValues = listOf(1, 4))
+        finishSetup(g, List(4) { Suit.TIAO })
+        setHand(g, 0, "111m234m567m123p11p") // 14 张
+        setHand(g, 1, "123m456m789m123m1p")   // 13 张，等 1 筒
+        setHand(g, 3, "111p234p567p89p11p")   // 13 张
+
+        // 第一次胡：0 号点炮
+        assertTrue(g.discard(Tile(Suit.TONG, 1)))
+        assertTrue(g.claim(1, Claim.Hu))
+        assertEquals(listOf(1), g.winners)
+        assertFalse("血流成河一家胡不结束", g.isOver)
+
+        // 其余家过 → 继续摸打（turn 顺序 0→3→2→1）
+        g.pass(2)
+        g.pass(3)
+        assertEquals(Phase.DRAW, g.phase)
+        assertEquals(3, g.current)
+
+        // 3 号摸牌打出 1 筒 → 1 号（已胡）**再胡一次**
+        g.draw()
+        assertEquals(Phase.DISCARD, g.phase)
+        assertTrue(g.discard(Tile(Suit.TONG, 1)))
+        assertTrue(g.claim(1, Claim.Hu))
+        assertEquals(listOf(1, 1), g.winners)
+        assertFalse("血流成河允许重复胡，不因此结束", g.isOver)
+
+        // 过完这一轮 → 只有牌墙摸完才结束
+        g.pass(0)
+        g.pass(2)
+        assertEquals(2, g.current)
+        g.wall.clear()
+        assertNull(g.draw())
+        assertTrue(g.isOver)
+        assertFalse("有人胡过，不算流局", g.isDrawGame)
+    }
+
+    @Test
+    fun `血流成河 - 自摸后留在出牌阶段继续玩`() {
+        val g = MahjongGame(mode = GameMode.BLOOD_FLOW, seed = 3L, diceValues = listOf(1, 4))
+        finishSetup(g, List(4) { Suit.TIAO })
+        setHand(g, 0, "111m234m567m123p11p") // 庄家 14 张已是胡牌型
+        assertTrue(g.selfDrawWin())
+        assertEquals(listOf(0), g.winners)
+        assertFalse(g.isOver)
+        // 赢家留在出牌阶段：打掉第 14 张再继续
+        assertEquals(Phase.DISCARD, g.phase)
+        assertEquals(0, g.current)
+        assertTrue(g.discard(Tile(Suit.TONG, 1)))
+    }
+
+    // ---------- 练习模式 ----------
+
+    @Test
+    fun `练习模式 - 定缺后任意座位可摸打`() {
+        val g = MahjongGame(mode = GameMode.PRACTICE, seed = 6L, diceValues = listOf(1, 4))
+        // 练习模式与血战同流程：换三张 + 定缺后进入牌局
+        finishSetup(g, List(4) { Suit.TIAO })
+        assertEquals(55, g.remaining)
+        assertEquals(108, g.remaining + g.allHandsCounts().sum())
+
+        // 四家手牌摆好，避免随机牌产生意外鸣牌
+        setHand(g, 0, "111p234p567p89p1m1z1z") // 14 张，打 1 东（无人能碰/胡）
+        setHand(g, 1, "123m456m789m123m2z")
+        setHand(g, 2, "111m234m567m123p1p")
+        setHand(g, 3, "111s456s789s123s3z")
+
+        // 0 号出牌 → 三家都过 → 轮到 3 号
+        assertTrue(g.discard(Tile(Suit.HONOR, 1)))
+        g.pass(1)
+        g.pass(2)
+        g.pass(3)
+        assertEquals(Phase.DRAW, g.phase)
+        assertEquals(3, g.current)
+
+        // 3 号也能摸打（练习模式：任何座位都由玩家代打）
+        g.draw()
+        assertEquals(14, g.handOf(3).size)
+        assertEquals(Phase.DISCARD, g.phase)
+        assertTrue(g.discard(g.handOf(3).first()))
+        assertEquals(3, g.lastDiscarder)
+        g.pass(0)
+        g.pass(1)
+        g.pass(2)
+        assertEquals(Phase.DRAW, g.phase)
+        assertEquals(2, g.current)
+    }
 }
