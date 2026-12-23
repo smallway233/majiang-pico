@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.SystemClock
@@ -95,6 +96,9 @@ private const val GRAB_LIFT_THRESHOLD = 0.06f
 
 /** 抓起高亮（四条亮杆）的子实体名前缀，便于增删。 */
 private const val GRAB_GLOW = "grabGlow"
+
+/** 指示箭头每帧最大转角（度）：32ms 一帧 → 约 220°/s，360° 最多 1.7s 转完。 */
+private const val POINTER_STEP_DEG = 7f
 
 /** 每步（摸/打/鸣）之间的间隔，便于肉眼观察牌局推进。 */
 private const val STEP_MS = 500L
@@ -227,6 +231,15 @@ fun MahjongTableScene(
                 scene.rotateLoadSpinner(6f) // 6°/32ms ≈ 187°/s
                 delay(32)
             }
+        }
+    }
+
+    // 指示箭头：准备后每 32ms 推进一步转向（走最短弧，360° 约 1.7s），对局驱动不参与
+    LaunchedEffect(ready) {
+        if (!ready) return@LaunchedEffect
+        while (true) {
+            scene.tickPointer()
+            delay(32)
         }
     }
 
@@ -514,6 +527,16 @@ private class MahjongSceneState {
     /** 换三张选中态：牌体四条竖边的细杆网格 + 亮色材质（凸出棱线约 1mm）。 */
     private lateinit var highlightEdgeMesh: MeshResource
     private lateinit var highlightMaterial: UnlitMaterial
+
+    /** 桌面中央"当前出牌者"指示箭头：**2D 贴图平面**平贴桌面（与牌面同一套贴图方案）。 */
+    private lateinit var pointerMesh: MeshResource
+    private lateinit var pointerMaterial: UnlitMaterial
+    private var pointerTexture: TextureResource? = null
+    /** 箭头根节点（局部 +Z 即指向方向）。 */
+    private var pointerRoot: Entity? = null
+    /** 箭头当前朝向 / 目标朝向（度，`Layout.seatYaw` 语义）。 */
+    private var pointerYawDeg = 0f
+    private var pointerTargetDeg = 0f
     /**
      * 0 号手牌里已勾选要换出的**手牌下标**集合（**不是牌型索引**）。
      *
@@ -714,6 +737,13 @@ private class MahjongSceneState {
         highlightMaterial = UnlitMaterial.create()
             .apply { setBaseColor(Color4(1f, 0.86f, 0.15f, 1f)) }
             .persisted()
+        // 指示箭头：**2D 贴图平面**，平贴在毛毡上（pitch -90 朝上，透明贴图，跟牌面同一套做法）。
+        // 长 8.4cm：箭尖止于牌河内侧（RIVER_OFFSET 0.10 - 半张牌 0.014），不会被牌河压住
+        pointerMesh = MeshResource.createPlane(0.07f, 0.084f).persisted()
+        pointerTexture = TextureResource(pointerBitmap()).persisted()
+        pointerMaterial = UnlitMaterial.create(BlendingMode.TRANSPARENT)
+            .apply { setBaseColorTexture(pointerTexture!!) }
+            .persisted()
         diceBodyMaterial = UnlitMaterial.create().apply { setBaseColor(Color4(0.97f, 0.96f, 0.93f, 1f)) }.persisted()
         resourcesCreated = true
 
@@ -731,13 +761,35 @@ private class MahjongSceneState {
         // **必须在阶段1 就建出来** —— 用户"点进牌局瞬间要看到的"就是它
         buildLoadSpinner(sceneRoot)
 
-        // 5.5 HUD 挂载面板的锚点（信息面板在牌桌上方悬浮、dock 面板在玩家侧桌沿）
+        // 桌面中央的"当前出牌者"指示箭头：**2D 平面平贴在毛毡上**，尾端落在圆心、箭尖朝外，
+        // 就像牌面上印的 `=>`。平面法线朝上（pitch -90），贴图"上"经 yaw 180 后指向 +Z，
+        // 因此根节点 yaw 直接取 `Layout.seatYaw(current)` 即可指向该家。
+        // 未准备时隐藏（中央留给加载转牌），准备后由 setReady 打开。
+        pointerRoot = Entity().also { it.setName("turnPointer") }
+            .place(0f, Layout.tableTopY + 0.002f, 0f)
+            .also { root0 ->
+                // 平面长 0.084 → 中心外移 0.042，使尾端正好压在圆心（骰子下方，不影响读数）
+                root0.addChild(
+                    ModelEntity(pointerMesh, pointerMaterial)
+                        .place(0f, 0f, 0.042f, yawDeg = 180f, pitchDeg = -90f)
+                        .also { it.setName("turnPointerPlate") }
+                )
+                setPointerVisible(root0, false)
+                sceneRoot.addChild(root0)
+            }
+
+        // 5.5 HUD 挂载面板的锚点（信息面板在牌桌上方悬浮、dock 面板在玩家侧桌沿上方）
         //    注意：面板是世界空间里的**小区域**、不带碰撞体，因此不会截断空间射线 ——
         //    这正是"单窗口 + 挂载面板"能取代"HUD 独立浮窗"的原因。
+        //    **两个约束一起满足**：
+        //    ① 必须落在窗口内容裁剪半径内（实测 0.384m，缩放后还要留余量）——
+        //       早先 dock 放在 z=0.385/0.40，超半径后被整体裁掉，玩家根本看不到「准备」按钮；
+        //    ② 必须高于桌面，否则俯视时被桌面板压住。
+        //    所以 dock 取 z=0.33（半径内）、y 抬高 9cm，悬在玩家侧桌沿上方，既不裁剪也不遮挡。
         infoAnchor = Entity().also { it.setName("infoPanelAnchor") }
-            .place(0f, Layout.tableTopY + 0.15f, -0.06f, yawDeg = 0f, pitchDeg = -15f)
+            .place(0f, Layout.tableTopY + 0.19f, -0.05f, yawDeg = 0f, pitchDeg = -15f)
         dockAnchor = Entity().also { it.setName("dockPanelAnchor") }
-            .place(0f, Layout.tableTopY - 0.02f, 0.385f, yawDeg = 0f, pitchDeg = -12f)
+            .place(0f, Layout.tableTopY + 0.09f, 0.33f, yawDeg = 0f, pitchDeg = -20f)
         sceneRoot.addChild(infoAnchor!!)
         sceneRoot.addChild(dockAnchor!!)
 
@@ -1290,6 +1342,44 @@ private class MahjongSceneState {
         grabbedTile = null
     }
 
+    // ---------------------------------------------------------------- 指示箭头
+
+    /** 切换指示箭头（及其子实体）的可见性：未准备时隐藏，准备后才出现。 */
+    private fun setPointerVisible(entity: Entity, visible: Boolean) {
+        entity.components[ModelComponent::class.java]?.let {
+            if (it.isVisible != visible) it.isVisible = visible
+        }
+        entity.getChildren().toList().forEach { child ->
+            val model = child?.components?.get(ModelComponent::class.java) ?: return@forEach
+            if (model.isVisible != visible) model.isVisible = visible
+        }
+    }
+
+    /**
+     * 指示箭头**平滑转向**当前出牌者（由组合层的 32ms 循环驱动，不占对局驱动）。
+     *
+     * 走最短弧：`delta` 归一到 (-180, 180]，因此 0 号 ↔ 3 号之间不会绕远路，
+     * 每帧最多转 [POINTER_STEP_DEG]°，360° 约 1.7s。
+     */
+    fun tickPointer() {
+        val root = pointerRoot ?: return
+        if (!isReady) return
+        var delta = pointerTargetDeg - pointerYawDeg
+        delta = ((delta + 540f) % 360f) - 180f
+        pointerYawDeg = if (abs(delta) <= POINTER_STEP_DEG) {
+            pointerTargetDeg
+        } else {
+            pointerYawDeg + delta.coerceIn(-POINTER_STEP_DEG, POINTER_STEP_DEG)
+        }
+        root.components[TransformComponent::class.java]
+            ?.setEulerAngles(EulerAngles(0f, pointerYawDeg, 0f))
+    }
+
+    /** 目标朝向 = 当前该出牌的座位（换三张/定缺阶段即庄家）。 */
+    private fun updatePointerTarget(game: MahjongGame) {
+        pointerTargetDeg = Layout.seatYaw(game.current).toFloat()
+    }
+
     /**
      * 实体名 → 座位号：`hand<seat>-<index>:<牌名>` / `face<seat>-<index>:<牌名>`。
      *
@@ -1355,6 +1445,8 @@ private class MahjongSceneState {
         }
         // 状态/开门家变了就重摆牌墙（有指纹去重，正常每 tick 只做一次字符串比较）
         layoutWallSeats(game)
+        // 指示箭头：目标朝向跟着当前出牌者走（真正转动由 tickPointer 平滑推进）
+        updatePointerTarget(game)
         // 发牌动画：四家手牌全部建好后统一起算，之后每 tick 按"四张一组"推进可见数量
         advanceDeal()
         // 推进换三张飞牌 / 杠牌下落 / 定缺标记等阶段动画（帧驱动，不阻塞对局）
@@ -2020,6 +2112,8 @@ private class MahjongSceneState {
         isReady = value
         // 点准备 → 收起中央的加载牌 + 挂起发牌动画（等四家手牌都建好再统一起算）；退回未准备 → 反向
         setLoadSpinnerVisible(!value)
+        // 指示箭头与加载牌互斥：准备后才指向当前出牌者
+        pointerRoot?.let { setPointerVisible(it, value) }
         dealArmed = value
         dealStartMs = Long.MIN_VALUE
         for (i in dealVisibleLogged.indices) dealVisibleLogged[i] = -1
@@ -2133,6 +2227,7 @@ private class MahjongSceneState {
         dockPanelEntity = null
         infoAnchor = null
         dockAnchor = null
+        pointerRoot = null
         // build() 可能中途失败，只在确实创建过资源后才释放
         if (!resourcesCreated) return
         resourcesCreated = false
@@ -2144,12 +2239,15 @@ private class MahjongSceneState {
             feltTexture, woodTexture, backTexture,
             feltMaterial, edgeMaterial, brassMaterial, handBodyMaterial, diceBodyMaterial, backMaterial,
             highlightEdgeMesh, highlightMaterial,
+            pointerMesh, pointerMaterial,
             handTileShape, handTilePhysics,
         ).forEach { it.close() }
         faceMaterials.values.forEach { it.close() }
         faceMaterials.clear()
         faceTextures.forEach { it.close() }
         faceTextures.clear()
+        pointerTexture?.close()
+        pointerTexture = null
         dicePipMaterials.values.forEach { it.close() }
         dicePipMaterials.clear()
         dicePipTextures.forEach { it.close() }
@@ -2229,6 +2327,36 @@ private class MahjongSceneState {
         toGlobal()
         return this
     }
+}
+
+/**
+ * 指示箭头贴图：透明底 + 实心 `=>`（尾部在画布底边、箭尖在顶部）。
+ *
+ * 平面平贴桌面时贴图"上"朝外，所以画布 y 轴（向下）的底边正好落在桌面圆心；
+ * 箭头占满画布上半部分，杆略窄、三角头宽，远看是一根清晰的实心箭头。
+ */
+private fun pointerBitmap(): Bitmap {
+    val width = 200
+    val height = 240
+    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.rgb(255, 96, 12)
+    }
+    // 杆：从底部（桌面圆心）往上，与三角头重叠一段，避免接缝
+    canvas.drawRoundRect(
+        RectF(width / 2f - 17f, 86f, width / 2f + 17f, height.toFloat()),
+        10f, 10f, paint,
+    )
+    // 实心三角箭尖
+    val head = Path().apply {
+        moveTo(width / 2f, 6f)
+        lineTo(width / 2f + 76f, 104f)
+        lineTo(width / 2f - 76f, 104f)
+        close()
+    }
+    canvas.drawPath(head, paint)
+    return bitmap
 }
 
 /** 骰子点数贴图：透明底 + 黑色圆点，叠在象牙白骰体顶面（透明区不能是纯黑，必须 alpha=0）。 */
