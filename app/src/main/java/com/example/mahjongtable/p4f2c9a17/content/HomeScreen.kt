@@ -43,7 +43,7 @@ fun HomeScreen(onChooseMode: () -> Unit) {
                 .padding(horizontal = 64.dp, vertical = 48.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text("桌面对决 · 麻将", style = PicoTheme.typography.displaySmall)
+            Text("冬日雀馆", style = PicoTheme.typography.displaySmall)
             Spacer(Modifier.height(12.dp))
             Text("PICO Spatial 版 · 单机对战 3 个 AI", style = PicoTheme.typography.titleMedium)
 
