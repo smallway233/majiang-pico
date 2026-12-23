@@ -521,7 +521,7 @@ private class MahjongSceneState {
     /** 手牌与牌墙牌体共用的素色材质（花色由正面的牌面片承担；牌墙只露素色背面）。 */
     private lateinit var handBodyMaterial: UnlitMaterial
 
-    /** 牌背贴图与材质：所有牌型共用一张圣诞卡素材（见 assets/tile_back.png）。 */
+    /** 牌背贴图与材质：所有牌型共用一张圣诞树素材（见 assets/xmas_tree_cutout.png）。 */
     private lateinit var backTexture: TextureResource
     private lateinit var backMaterial: UnlitMaterial
     /** 换三张选中态：牌体四条竖边的细杆网格 + 亮色材质（凸出棱线约 1mm）。 */
@@ -2473,11 +2473,35 @@ private fun faceBitmap(assets: AssetManager, tile: Tile): Bitmap {
     return scaled
 }
 
-/** 牌背贴图：assets/tile_back.png（用户提供的圣诞卡素材），所有牌型共用一张。 */
-private fun tileBackBitmap(assets: AssetManager): Bitmap =
-    assets.open("tile_back.png").use { stream ->
-        requireNotNull(BitmapFactory.decodeStream(stream)) { "无法解码牌背素材 tile_back.png" }
+/**
+ * 牌背贴图：把 `assets/xmas_tree_cutout.png`（透明背景的圣诞树）铺在 #941315 底色上，牌背尺寸 160×224（5:7，与牌面同比例）。
+ *
+ * 原素材是 1080×1918 的竖图，直接贴到 5:7 的牌背平面上会被拉伸；
+ * 这里先按 1/4 采样解码（270×479，解码快、够用），再等比缩放**完整居中**绘制，
+ * 两侧留出的空白就是要求的背景色 #941315。
+ */
+private fun tileBackBitmap(assets: AssetManager): Bitmap {
+    val width = 160
+    val height = 224
+    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+    canvas.drawColor(0xFF941315.toInt())
+    val options = BitmapFactory.Options().apply { inSampleSize = 4 }
+    val tree = assets.open("xmas_tree_cutout.png").use { stream ->
+        requireNotNull(BitmapFactory.decodeStream(stream, null, options)) {
+            "无法解码牌背素材 xmas_tree_cutout.png"
+        }
     }
+    val scale = minOf(width.toFloat() / tree.width, height.toFloat() / tree.height)
+    val drawW = tree.width * scale
+    val drawH = tree.height * scale
+    val left = (width - drawW) / 2f
+    val top = (height - drawH) / 2f
+    val paint = Paint().apply { isFilterBitmap = true }
+    canvas.drawBitmap(tree, null, RectF(left, top, left + drawW, top + drawH), paint)
+    tree.recycle()
+    return bitmap
+}
 
 /** 万子：黑色中文数字 + 红色"万"。 */
 private fun drawWan(
