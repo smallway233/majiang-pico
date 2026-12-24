@@ -7,6 +7,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.SystemClock
@@ -42,8 +44,10 @@ import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.ecs.ViewCoordinateSpace
 import com.pico.spatial.core.ecs.resource.AnimationResource
 import com.pico.spatial.core.ecs.resource.BlendingMode
+import com.pico.spatial.core.ecs.resource.BoxOption
 import com.pico.spatial.core.ecs.resource.MeshResource
 import com.pico.spatial.core.ecs.resource.PhysicsMaterialResource
+import com.pico.spatial.core.ecs.resource.PrimitiveBoxTopology
 import com.pico.spatial.core.ecs.resource.Resource
 import com.pico.spatial.core.ecs.resource.ShapeResource
 import com.pico.spatial.core.ecs.resource.TextureResource
@@ -336,10 +340,28 @@ private object Layout {
     const val TILE_H = 0.028f        // 牌高（立起时的上下方向）
     const val TILE_D = 0.016f        // 牌厚
 
-    /** 牌面：单面平面（零厚度、背面剔除），贴在牌体正面 0.5mm 处。用盒体会产生侧棱，侧棱上是被挤压的贴图。 */
-    const val PLATE_W = 0.0192f
-    const val PLATE_H = 0.0269f     // 与素材 448×627 同比例（5:7），避免牌面被拉伸
-    const val PLATE_Z = TILE_D / 2f + 0.0005f
+    /** 素白牌身罩片：厚度占牌体的 3/4，剩下的 1/4（牌背侧）露出牌体本身的红色 #941315。 */
+    const val SHELL_RATIO = 0.75f
+    /** 罩片在宽/高方向比牌体各外扩 0.4mm，避开与牌体侧面的共面闪烁。 */
+    const val SHELL_INFLATE = 0.0004f
+
+    /** 牌体棱角圆角半径：STANDARD 拓扑下 12 条棱与 8 个角都按这个半径倒圆。 */
+    const val TILE_CORNER = 0.0016f
+
+    /**
+     * 牌面/牌背贴片：贴在牌体平面区域内（宽高 = 牌宽高各减去两侧圆角），
+     * 贴片自身再按 [PLATE_MASK_RATIO] 削圆角，于是图案正好落在牌体的平面上，不会探出圆角。
+     * 宽高比固定 5:7 与素材一致，避免拉伸。
+     */
+    const val PLATE_W = 0.0168f
+    const val PLATE_H = 0.02352f
+    /** 贴片圆角半径 = 牌体圆角的一半，保证图案在平面区内不露直角。 */
+    const val PLATE_MASK_RATIO = 0.75f
+    /**
+     * 贴片层面：必须比素白罩片正面（TILE_D/2 - TILE_D*0.25 + 0.0002 = 8.2mm）再往外一点，
+     * 否则牌面贴图会被罩片整个盖住 → 牌面一片空白。这里取 8.3mm（高出罩片 0.1mm）。
+     */
+    const val PLATE_Z = TILE_D / 2f + 0.0003f
 
     /** 牌背贴片：贴在牌体背面的同一块平面（绕 Y 轴转 180°，法线朝 -Z）。 */
     const val PLATE_BACK_Z = -PLATE_Z
@@ -518,8 +540,15 @@ private class MahjongSceneState {
     private lateinit var handTileShape: ShapeResource
     private lateinit var handTilePhysics: PhysicsMaterialResource
 
-    /** 手牌与牌墙牌体共用的素色材质（花色由正面的牌面片承担；牌墙只露素色背面）。 */
+    /** 素白牌身罩片材质（花色由正面的牌面片承担，牌身侧面的白由这层罩片露出来）。 */
     private lateinit var handBodyMaterial: UnlitMaterial
+
+    /** 牌体本身染成的红色 #941315：罩片只盖住牌面侧 3/4，剩下牌背侧 1/4 就露出一圈红。 */
+    private lateinit var tileRedMaterial: UnlitMaterial
+
+    /** 素白罩片网格：平放牌（厚度在 Y）/ 立起牌（厚度在 Z），厚度均为牌体的 3/4。 */
+    private lateinit var shellFlatMesh: MeshResource
+    private lateinit var shellStandMesh: MeshResource
 
     /** 牌背贴图与材质：所有牌型共用一张圣诞树素材（见 assets/xmas_tree_cutout.png）。 */
     private lateinit var backTexture: TextureResource
@@ -698,14 +727,8 @@ private class MahjongSceneState {
             Vector3(Layout.FOOT_SIZE, Layout.FOOT_HEIGHT, Layout.FOOT_SIZE),
             cornerRadius = 0.003f,
         ).persisted()
-        flatTileMesh = MeshResource.createBox(
-            Vector3(Layout.TILE_W, Layout.TILE_D, Layout.TILE_H),
-            cornerRadius = 0.0035f,
-        ).persisted()
-        standTileMesh = MeshResource.createBox(
-            Vector3(Layout.TILE_W, Layout.TILE_H, Layout.TILE_D),
-            cornerRadius = 0.0035f,
-        ).persisted()
+        flatTileMesh = tileMeshBox(Vector3(Layout.TILE_W, Layout.TILE_D, Layout.TILE_H))
+        standTileMesh = tileMeshBox(Vector3(Layout.TILE_W, Layout.TILE_H, Layout.TILE_D))
         facePlateMesh = MeshResource.createPlane(Layout.PLATE_W, Layout.PLATE_H).persisted()
         diceMesh = MeshResource.createBox(
             Vector3(Layout.DICE_SIZE, Layout.DICE_SIZE, Layout.DICE_SIZE),
@@ -728,7 +751,28 @@ private class MahjongSceneState {
         edgeMaterial = UnlitMaterial.create().apply { setBaseColorTexture(woodTexture) }.persisted()
         brassMaterial = UnlitMaterial.create().apply { setBaseColor(Color4(0.62f, 0.43f, 0.16f, 1f)) }.persisted()
         handBodyMaterial = UnlitMaterial.create().apply { setBaseColor(Color4(0.93f, 0.91f, 0.83f, 1f)) }.persisted()
-        backMaterial = UnlitMaterial.create().apply { setBaseColorTexture(backTexture) }.persisted()
+        // 牌体本身是 #941315：靠牌面 3/4 被素白罩片盖住，靠牌背 1/4 露出红色，红色沿牌体绕一周
+        tileRedMaterial = UnlitMaterial.create()
+            .apply { setBaseColor(Color4(148 / 255f, 19 / 255f, 21 / 255f, 1f)) }
+            .persisted()
+        // 罩片宽度/高度比牌体各大 0.4mm，避免与牌体侧面共面打架（凸出量在 2cm 牌上不可见）
+        shellFlatMesh = tileMeshBox(
+            Vector3(
+                Layout.TILE_W + Layout.SHELL_INFLATE,
+                Layout.TILE_D * Layout.SHELL_RATIO,
+                Layout.TILE_H + Layout.SHELL_INFLATE,
+            ),
+        )
+        shellStandMesh = tileMeshBox(
+            Vector3(
+                Layout.TILE_W + Layout.SHELL_INFLATE,
+                Layout.TILE_H + Layout.SHELL_INFLATE,
+                Layout.TILE_D * Layout.SHELL_RATIO,
+            ),
+        )
+        backMaterial = UnlitMaterial.create(BlendingMode.TRANSPARENT)
+            .apply { setBaseColorTexture(backTexture) }
+            .persisted()
 
         // 换三张选中态的边缘高亮：细杆贴着牌体四条竖边，材质用亮黄（无光照，不受打光影响）
         highlightEdgeMesh = MeshResource.createBox(
@@ -788,8 +832,10 @@ private class MahjongSceneState {
         //    所以 dock 取 z=0.33（半径内）、y 抬高 9cm，悬在玩家侧桌沿上方，既不裁剪也不遮挡。
         infoAnchor = Entity().also { it.setName("infoPanelAnchor") }
             .place(0f, Layout.tableTopY + 0.19f, -0.05f, yawDeg = 0f, pitchDeg = -15f)
+        // dock 平铺到桌面上：pitch=-88° 几乎水平躺在毛毡上（比毛毡高 6mm），
+        // 射线从它上方掠过打到手牌 → 不再挡手牌；z=0.245 落在手牌（0.31）与牌河之间，也不压住牌。
         dockAnchor = Entity().also { it.setName("dockPanelAnchor") }
-            .place(0f, Layout.tableTopY + 0.09f, 0.33f, yawDeg = 0f, pitchDeg = -20f)
+            .place(0f, Layout.tableTopY + 0.006f, 0.245f, yawDeg = 0f, pitchDeg = -88f)
         sceneRoot.addChild(infoAnchor!!)
         sceneRoot.addChild(dockAnchor!!)
 
@@ -873,9 +919,11 @@ private class MahjongSceneState {
             val (stack, layer) = Layout.stackAndLayer(i, seatCount)
             val x = (stack - (seatStacks - 1) / 2f) * Layout.STEP
             val y = Layout.flatTileY + layer * Layout.TILE_D
-            val entity = ModelEntity(flatTileMesh, handBodyMaterial)
+            val entity = ModelEntity(flatTileMesh, tileRedMaterial)
                 .place(x, y, 0f)
                 .also { it.setName("wall$seat-$i") }
+            // 牌墙的牌扣着：牌面朝 -Y，素白罩片盖下面 3/4，朝上的 1/4 露出红色
+            attachBodyShell(entity, flat = true, faceSign = -1f)
             // 牌墙的牌是扣着的，朝上那一面就是牌背，贴牌背素材
             entity.addChild(
                 ModelEntity(facePlateMesh, backMaterial)
@@ -1611,10 +1659,11 @@ private class MahjongSceneState {
                 val offset = (i - (outgoing.size - 1) / 2f) * Layout.STEP
                 val start = Vector3(handPos.x + offset, Layout.standTileY, handPos.z)
                 val end = Vector3(targetPos.x + offset, Layout.standTileY, targetPos.z)
-                val body = ModelEntity(standTileMesh, handBodyMaterial).also {
+                val body = ModelEntity(standTileMesh, tileRedMaterial).also {
                     it.setName("swapFly$seat-$i:${tile.displayName}")
                     parent.addChild(it)
                 }
+                attachBodyShell(body, flat = false, faceSign = 1f)
                 faceMaterialFor(tile)?.let { material ->
                     body.addChild(
                         ModelEntity(facePlateMesh, material)
@@ -1868,9 +1917,11 @@ private class MahjongSceneState {
         val y = Layout.standTileY + if (selected) Layout.TILE_H / 3f else 0f
         // 练习模式：其余三家的手牌牌面转朝 0 号玩家（世界 +Z），四家手牌都看得清、点得到
         val faceYaw = if (lastGame?.mode == GameMode.PRACTICE && seat != 0) -Layout.seatYaw(seat) else 0f
-        val body = ModelEntity(standTileMesh, handBodyMaterial)
+        val body = ModelEntity(standTileMesh, tileRedMaterial)
             .place(x, y, 0f, yawDeg = faceYaw)
             .also { it.setName("hand$seat-$index:${tile.displayName}") }
+        // 立起的牌：牌面朝 +Z（练习模式转朝玩家时整体 yaw，罩片作为子节点跟着转）
+        attachBodyShell(body, flat = false, faceSign = 1f)
         val face = faceMaterialFor(tile)?.let { material ->
             ModelEntity(facePlateMesh, material)
                 .place(0f, 0f, Layout.PLATE_Z)
@@ -1985,14 +2036,51 @@ private class MahjongSceneState {
     }
 
     /**
+     * 牌体网格：STANDARD 拓扑 + 圆角半径。
+     *
+     * 原来的 `createBox(size, cornerRadius)` 只把四条长棱倒圆，牌的**八个角**仍是硬棱角；
+     * 换成 STANDARD 拓扑后 12 条棱、8 个角全部按 [Layout.TILE_CORNER] 倒成弧面。
+     */
+    private fun tileMeshBox(size: Vector3): MeshResource =
+        MeshResource.createBox(
+            BoxOption(size)
+                .setTopology(PrimitiveBoxTopology.STANDARD)
+                .setCornerRadius(Layout.TILE_CORNER),
+        ).persisted()
+
+    /**
+     * 给牌体加一层素白罩片，让侧面呈"牌面侧 3/4 白 + 牌背侧 1/4 红"（红即牌体本色的 #941315，绕牌一周）。
+     *
+     * 罩片厚 [Layout.SHELL_RATIO]（3/4 牌厚），沿牌面方向顶到牌面那一侧：
+     * 牌面在 +Z（立起牌）时罩片中心 z = +(1/8)牌厚，牌面在 -Y（平放扣着）时中心 y = -(1/8)牌厚。
+     *
+     * @param flat true = 平放牌（厚度在 Y 轴）；false = 立起牌（厚度在 Z 轴）
+     * @param faceSign 牌面朝向的正负号（+1 = +Y/+Z，-1 = -Y/-Z）
+     */
+    private fun attachBodyShell(body: Entity, flat: Boolean, faceSign: Float) {
+        val shell = ModelEntity(if (flat) shellFlatMesh else shellStandMesh, handBodyMaterial)
+            .also { it.setName("bodyShell") }
+        // 再往牌面外顶 0.2mm，避免罩片正面与牌体正面共面；牌面片在 0.5mm 外，不会被挡住
+        val offset = faceSign * (Layout.TILE_D * 0.125f + 0.0002f)
+        if (flat) {
+            shell.place(0f, offset, 0f)
+        } else {
+            shell.place(0f, 0f, offset)
+        }
+        body.addChild(shell)
+    }
+
+    /**
      * 平放的牌 + 朝上的牌面（牌面平面绕 X 轴 -90°，法线朝 +Y），并做入场缩放动画。
      *
      * @param faceUp false = **盖起来显示牌背**（暗杠用，以区别亮牌面的明杠/补杠）
      */
     private fun makeFlatFacedTile(name: String, tile: Tile, x: Float, z: Float, faceUp: Boolean = true): Entity {
-        val body = ModelEntity(flatTileMesh, handBodyMaterial)
+        val body = ModelEntity(flatTileMesh, tileRedMaterial)
             .place(x, Layout.flatTileY, z)
             .also { it.setName(name) }
+        // 平放：牌面朝上时罩片盖的是上面 3/4，扣着（暗杠）时反过来
+        attachBodyShell(body, flat = true, faceSign = if (faceUp) 1f else -1f)
         val plateMaterial = if (faceUp) faceMaterialFor(tile) else backMaterial
         plateMaterial?.let { material ->
             body.addChild(
@@ -2057,8 +2145,9 @@ private class MahjongSceneState {
      * 只在**未准备**时可见（此时桌上没手牌，正中央正好是空的）。
      */
     private fun buildLoadSpinner(parent: Entity) {
-        val body = ModelEntity(standTileMesh, handBodyMaterial)
+        val body = ModelEntity(standTileMesh, tileRedMaterial)
             .also { it.setName("loadSpinner") }
+        attachBodyShell(body, flat = false, faceSign = 1f)
         // 发财 = HONOR rank 6 → faces/green.png（字牌素材里就有）
         faceMaterialFor(Tile(Suit.HONOR, 6))?.let { material ->
             body.addChild(
@@ -2236,8 +2325,10 @@ private class MahjongSceneState {
         listOf(
             tableMesh, edgeMesh, trimXMesh, trimZMesh, legMesh, footMesh,
             flatTileMesh, standTileMesh, facePlateMesh, diceMesh, dicePipMesh,
+            shellFlatMesh, shellStandMesh,
             feltTexture, woodTexture, backTexture,
-            feltMaterial, edgeMaterial, brassMaterial, handBodyMaterial, diceBodyMaterial, backMaterial,
+            feltMaterial, edgeMaterial, brassMaterial, handBodyMaterial, tileRedMaterial,
+            diceBodyMaterial, backMaterial,
             highlightEdgeMesh, highlightMaterial,
             pointerMesh, pointerMaterial,
             handTileShape, handTilePhysics,
@@ -2437,6 +2528,34 @@ private fun feltBitmap(): Bitmap {
 private val CN_DIGITS = listOf("一", "二", "三", "四", "五", "六", "七", "八", "九")
 
 /**
+ * 把贴片四周削成圆角（圆角半径按牌体 [Layout.TILE_CORNER] 换算到贴图像素）。
+ *
+ * 牌体是圆角立方体，贴片是矩形平面；不削圆角的话图案的四个直角会探出牌体棱角之外，
+ * 看起来像"另外浮了一层 2D 图"。削圆后图案边界与牌体平面区完全贴合，像是直接印在牌背/牌面上。
+ */
+private fun roundedTileDecal(bitmap: Bitmap): Bitmap {
+    val target = if (bitmap.isMutable) {
+        bitmap
+    } else {
+        requireNotNull(bitmap.copy(Bitmap.Config.ARGB_8888, true)) { "牌面贴图无法转为可变位图" }
+    }
+    val radiusPx = target.width / Layout.PLATE_W * Layout.TILE_CORNER * Layout.PLATE_MASK_RATIO
+    val canvas = Canvas(target)
+    val paint = Paint().apply {
+        isAntiAlias = true
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+    }
+    canvas.drawRoundRect(
+        RectF(0f, 0f, target.width.toFloat(), target.height.toFloat()),
+        radiusPx,
+        radiusPx,
+        paint,
+    )
+    if (target !== bitmap) bitmap.recycle()
+    return target
+}
+
+/**
  * 从 mahjong_graphic 的默认风格竖版素材加载牌面。
  * 原图 272×389；[Layout.PLATE_W] / [Layout.PLATE_H] 使用相同比例。
  */
@@ -2467,10 +2586,13 @@ private fun faceBitmap(assets: AssetManager, tile: Tile): Bitmap {
     }
     // 素材是 448×627，牌面在 19×27mm 的牌上远不需要这么高分辨率；
     // 缩到 160×224（5:7）再交给 TextureResource，贴图创建耗时约降一个数量级
-    if (decoded.width == 160 && decoded.height == 224) return decoded
+    if (decoded.width == 160 && decoded.height == 224) {
+        val copy = roundedTileDecal(decoded)
+        return copy
+    }
     val scaled = Bitmap.createScaledBitmap(decoded, 160, 224, true)
     decoded.recycle()
-    return scaled
+    return roundedTileDecal(scaled)
 }
 
 /**
@@ -2500,7 +2622,8 @@ private fun tileBackBitmap(assets: AssetManager): Bitmap {
     val paint = Paint().apply { isFilterBitmap = true }
     canvas.drawBitmap(tree, null, RectF(left, top, left + drawW, top + drawH), paint)
     tree.recycle()
-    return bitmap
+    // 削圆角后四角透明：牌背贴片边界与牌体圆角完全重合，看起来是牌体自身的一面
+    return roundedTileDecal(bitmap)
 }
 
 /** 万子：黑色中文数字 + 红色"万"。 */

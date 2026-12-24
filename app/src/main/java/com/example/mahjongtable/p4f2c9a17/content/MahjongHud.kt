@@ -167,16 +167,16 @@ fun DockPanelContent(onExit: () -> Unit = {}) {
         verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // ---- 未开局：准备 ----
+        // ---- 未开局：操作按钮（退出）靠左，「准备」放最右侧 ----
         if (!ready) {
             DockRow {
                 Text("点「准备」开始对局", style = PicoTheme.typography.titleLarge)
+                Button(onClick = onExit) {
+                    Text("退出到首页", style = PicoTheme.typography.titleLarge)
+                }
                 Spacer(Modifier.weight(1f))
                 Button(onClick = { TableState.start() }) {
                     Text("准备", style = PicoTheme.typography.titleLarge)
-                }
-                Button(onClick = onExit) {
-                    Text("退出到首页", style = PicoTheme.typography.titleLarge)
                 }
             }
             return@Column
@@ -185,31 +185,31 @@ fun DockPanelContent(onExit: () -> Unit = {}) {
         // ---- 开局阶段一：换三张（点手牌选 3 张 → 送出）----
         if (!game.isSwapCommitted) {
             DockRow {
-                Text(
-                    text = if (swapPick.isEmpty()) "点手牌选 $SWAP_COUNT 张换出"
-                    else "已选 ${swapPick.size}/$SWAP_COUNT：" + swapPick.joinToString("、") { it.displayName },
-                    style = PicoTheme.typography.titleLarge,
-                )
-                Spacer(Modifier.weight(1f))
                 Button(
                     onClick = { TableState.commitSwap() },
                     enabled = swapPick.size == SWAP_COUNT,
                 ) {
                     Text("送出", style = PicoTheme.typography.titleLarge)
                 }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = if (swapPick.isEmpty()) "点手牌选 $SWAP_COUNT 张换出"
+                    else "已选 ${swapPick.size}/$SWAP_COUNT：" + swapPick.joinToString("、") { it.displayName },
+                    style = PicoTheme.typography.titleLarge,
+                )
             }
         }
 
         // ---- 开局阶段二：定缺 ----
         if (game.isSwapCommitted && !game.isSetupComplete) {
             DockRow {
-                Text("定缺：挑一门打完", style = PicoTheme.typography.titleLarge)
-                Spacer(Modifier.weight(1f))
                 Suit.entries.filter { !it.isHonor }.forEach { suit ->
                     Button(onClick = { TableState.chooseVoid(suit) }) {
                         Text(voidLabel(suit), style = PicoTheme.typography.titleLarge)
                     }
                 }
+                Spacer(Modifier.weight(1f))
+                Text("定缺：挑一门打完", style = PicoTheme.typography.titleLarge)
             }
         }
 
@@ -251,14 +251,14 @@ fun DockPanelContent(onExit: () -> Unit = {}) {
             }
         }
 
-        // ---- 练习模式：随时重开（自由牌局，不做局间自动重开）----
+        // ---- 练习模式：随时重开（自由牌局，不做局间自动重开）；操作按钮同样靠左 ----
         if (practice) {
             DockRow {
-                Text("练习模式 · 点任意一家手牌代打", style = PicoTheme.typography.titleLarge)
-                Spacer(Modifier.weight(1f))
                 Button(onClick = { TableState.restart() }) {
                     Text("重开一局", style = PicoTheme.typography.titleLarge)
                 }
+                Spacer(Modifier.weight(1f))
+                Text("练习模式 · 点任意一家手牌代打", style = PicoTheme.typography.titleLarge)
             }
         }
 
